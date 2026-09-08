@@ -1,0 +1,13 @@
+{
+  "name": "rigVideo",
+  "url": "https://github.com/rigkid/rigVideo.git",
+  "ref": "main",
+  "version": "0.1.0",
+  "author": "Rigkid",
+  "license": "MIT Rigkid Contributors",
+  "description": "Video IO - webcam capture (MF/VFW/V4L2), video file decode (FFmpeg when available), device hub with name identity + shared opens. CODE ONLY, leaf.",
+  "dependencies": [],
+  "include_paths": [
+    "src"
+  ]
+}
