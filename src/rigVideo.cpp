@@ -34,7 +34,7 @@ void rigVideo::setup() {
 		}
 	}
 	spdlog::info("[rigVideo] setup (webcam capture{}; device hub ready)",
-				 video::videoDecodeAvailable() ? " + FFmpeg video decode" : "");
+				 video::videoDecodeAvailable() ? " + video decode" : "");
 }
 
 void rigVideo::cleanup() {

@@ -1,7 +1,12 @@
 file(READ "${CMAKE_CURRENT_LIST_DIR}/pack.json" PACK_JSON)
 string(JSON PACK_NAME GET "${PACK_JSON}" name)
 
-option(RIGVIDEO_USE_FFMPEG "Decode video via system FFmpeg/libav in rigVideo" ON)
+# Windows decodes natively via Media Foundation; FFmpeg stays the default elsewhere.
+if(WIN32)
+	option(RIGVIDEO_USE_FFMPEG "Decode video via system FFmpeg/libav in rigVideo" OFF)
+else()
+	option(RIGVIDEO_USE_FFMPEG "Decode video via system FFmpeg/libav in rigVideo" ON)
+endif()
 
 set(_rigvideo_ffmpeg_libs "")
 set(_rigvideo_ffmpeg_includes "")
@@ -64,7 +69,9 @@ if(_rigvideo_has_ffmpeg)
 	target_compile_definitions(${PACK_NAME} PRIVATE RIGVIDEO_HAS_FFMPEG=1)
 	target_include_directories(${PACK_NAME} PRIVATE ${_rigvideo_ffmpeg_includes})
 	target_link_libraries(${PACK_NAME} PRIVATE ${_rigvideo_ffmpeg_libs})
-	message(STATUS "Configured pack: ${PACK_NAME} (webcam + FFmpeg video)")
+	message(STATUS "Configured pack: ${PACK_NAME} (webcam + FFmpeg video decode)")
+elseif(WIN32)
+	message(STATUS "Configured pack: ${PACK_NAME} (webcam + Media Foundation video decode)")
 else()
 	message(STATUS "Configured pack: ${PACK_NAME} (webcam; video decode OFF - no FFmpeg)")
 endif()
@@ -74,3 +81,11 @@ target_include_directories(${PACK_NAME} PUBLIC
 target_include_directories(${PACK_NAME} PRIVATE
 	"${CMAKE_CURRENT_LIST_DIR}/third_party/stb"
 )
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/tools/video_smoke.cpp")
+	add_executable(video_smoke "${CMAKE_CURRENT_LIST_DIR}/tools/video_smoke.cpp")
+	target_link_libraries(video_smoke PRIVATE ${PACK_NAME})
+	if(WIN32)
+		target_link_libraries(video_smoke PRIVATE mf mfplat mfreadwrite mfuuid ole32)
+	endif()
+endif()

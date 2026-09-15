@@ -8,8 +8,8 @@ namespace rigkit {
 namespace video {
 
 /**
- * @brief Decode video file frames to RGBA (FFmpeg when RIGVIDEO_HAS_FFMPEG).
- * @details open() fails clearly when FFmpeg was not linked or the file cannot be opened.
+ * @brief Decode video file frames to RGBA (FFmpeg when linked, else Media Foundation on Windows).
+ * @details open() fails clearly when no decode backend exists or the file cannot be opened.
  */
 class VideoDecoder {
   public:
@@ -41,13 +41,15 @@ class VideoDecoder {
 	std::string m_error;
 	std::string m_path;
 
-	void* m_fmt = nullptr;	///< AVFormatContext*
+	void* m_fmt = nullptr;	 ///< AVFormatContext* (FFmpeg) / IMFSourceReader* (Media Foundation)
 	void* m_codec = nullptr; ///< AVCodecContext*
 	void* m_frame = nullptr; ///< AVFrame*
 	void* m_frameRgba = nullptr;
 	void* m_pkt = nullptr;
 	void* m_sws = nullptr; ///< SwsContext*
-	int m_stream = -1;
+	int m_stream = -1;	   ///< FFmpeg video stream index
+	int m_srcFmt = -1;	   ///< FFmpeg source pixel format the sws converter was built for
+	int m_stride = 0;	   ///< Media Foundation row stride in bytes (negative = bottom-up)
 	int m_w = 0;
 	int m_h = 0;
 };
