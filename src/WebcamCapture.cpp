@@ -17,12 +17,12 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
-#include <vfw.h>
 #include <mfapi.h>
+#include <mferror.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
-#include <mferror.h>
+#include <vfw.h>
+#include <windows.h>
 #pragma comment(lib, "mf")
 #pragma comment(lib, "mfplat")
 #pragma comment(lib, "mfreadwrite")
@@ -610,8 +610,8 @@ bool WebcamCapture::refreshMfFormat() {
 		return false;
 	}
 	IMFMediaType* cur = nullptr;
-	if (FAILED(reader->GetCurrentMediaType(
-			static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &cur)) ||
+	if (FAILED(reader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
+										   &cur)) ||
 		!cur) {
 		return false;
 	}
@@ -651,9 +651,8 @@ bool WebcamCapture::grabMf(std::vector<uint8_t>& pixels, int& w, int& h, bool& i
 	DWORD streamIndex = 0;
 	DWORD flags = 0;
 	LONGLONG timestamp = 0;
-	HRESULT hr =
-		reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, &streamIndex,
-						   &flags, &timestamp, &sample);
+	HRESULT hr = reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0,
+									&streamIndex, &flags, &timestamp, &sample);
 	if (FAILED(hr)) {
 		m_error = "MF: ReadSample failed";
 		return false;
@@ -792,8 +791,8 @@ bool WebcamCapture::openVfw(int deviceIndex, int preferW, int preferH) {
 	m_useMf = false;
 	m_backendName = "vfw";
 	m_open = true;
-	spdlog::info("[WebcamCapture] opened device {} ({}x{} {} {}bpp) via VFW", deviceIndex, m_w,
-				 m_h, fourccLabel(st->compression), st->bitCount);
+	spdlog::info("[WebcamCapture] opened device {} ({}x{} {} {}bpp) via VFW", deviceIndex, m_w, m_h,
+				 fourccLabel(st->compression), st->bitCount);
 	return true;
 }
 
@@ -886,8 +885,8 @@ bool isCaptureNode(int fd) {
 	}
 	const bool capture = (cap.capabilities & V4L2_CAP_VIDEO_CAPTURE) != 0 ||
 						 (cap.device_caps & V4L2_CAP_VIDEO_CAPTURE) != 0;
-	const bool streaming = (cap.capabilities & V4L2_CAP_STREAMING) != 0 ||
-						   (cap.device_caps & V4L2_CAP_STREAMING) != 0;
+	const bool streaming =
+		(cap.capabilities & V4L2_CAP_STREAMING) != 0 || (cap.device_caps & V4L2_CAP_STREAMING) != 0;
 	return capture && streaming;
 }
 } // namespace
