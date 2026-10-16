@@ -26,19 +26,19 @@ void SharedWebcam::close() {
 }
 
 bool SharedWebcam::latest(uint64_t& lastSeenSeq, std::vector<uint8_t>& pixels, int& w, int& h,
-						  bool& isBgra) {
+						  FrameLayout& layout) {
 	std::lock_guard<std::mutex> lock(m_mutex);
 	// Whichever consumer polls first pulls the device's newest frame into the
 	// shared cache; everyone then copies from the cache at their own pace.
 	std::vector<uint8_t> fresh;
 	int fw = 0;
 	int fh = 0;
-	bool fBgra = false;
-	if (m_cap.grab(fresh, fw, fh, fBgra) && fw > 0 && fh > 0) {
+	FrameLayout freshLayout = FrameLayout::Rgba;
+	if (m_cap.grab(fresh, fw, fh, freshLayout) && fw > 0 && fh > 0) {
 		m_frame = std::move(fresh);
 		m_w = fw;
 		m_h = fh;
-		m_bgra = fBgra;
+		m_layout = freshLayout;
 		++m_seq;
 	}
 	if (m_seq == lastSeenSeq || m_frame.empty()) {
@@ -48,7 +48,7 @@ bool SharedWebcam::latest(uint64_t& lastSeenSeq, std::vector<uint8_t>& pixels, i
 	pixels = m_frame;
 	w = m_w;
 	h = m_h;
-	isBgra = m_bgra;
+	layout = m_layout;
 	return true;
 }
 
@@ -56,24 +56,24 @@ bool SharedWebcam::latest(uint64_t& lastSeenSeq, std::vector<uint8_t>& pixels, i
 // WebcamFeed
 // ---------------------------------------------------------------------------
 
-bool WebcamFeed::grab(std::vector<uint8_t>& pixels, int& w, int& h, bool& isBgra) {
+bool WebcamFeed::grab(std::vector<uint8_t>& pixels, int& w, int& h, FrameLayout& layout) {
 	if (!m_dev) {
 		return false;
 	}
-	return m_dev->latest(m_seenSeq, pixels, w, h, isBgra);
+	return m_dev->latest(m_seenSeq, pixels, w, h, layout);
 }
 
 bool WebcamFeed::grab(std::vector<uint8_t>& rgba, int& w, int& h) {
-	bool isBgra = false;
-	if (!grab(rgba, w, h, isBgra)) {
+	FrameLayout layout = FrameLayout::Rgba;
+	if (!grab(rgba, w, h, layout)) {
 		return false;
 	}
-	if (isBgra) {
-		for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
-			std::swap(rgba[i], rgba[i + 2]);
-		}
+	if (layout == FrameLayout::Rgba) {
+		return true;
 	}
-	return true;
+	std::vector<uint8_t> packed;
+	packed.swap(rgba);
+	return unpackLiveFrame(layout, packed.data(), packed.size(), w, h, rgba);
 }
 
 const std::string& WebcamFeed::lastError() const {
@@ -107,19 +107,24 @@ int VideoHub::resolveDevice(const std::string& name, int fallbackIndex) {
 			wanted = prefs->preferredCamera;
 		}
 	}
-	if (wanted.empty()) {
-		return fallbackIndex;
+	// Unplug / replug must see the live list, not the one from launch.
+	const auto devs = devices(true);
+	if (!wanted.empty()) {
+		for (const auto& d : devs) {
+			if (d.name == wanted) {
+				return d.index;
+			}
+		}
+		// Named camera is gone. Opening "whatever is at this index" would steal
+		// another deck's device (or a RealSense depth node).
+		return -1;
 	}
-	const auto devs = devices();
 	for (const auto& d : devs) {
-		if (d.name == wanted) {
-			return d.index;
+		if (d.index == fallbackIndex) {
+			return fallbackIndex;
 		}
 	}
-	if (!devs.empty()) {
-		return std::clamp(fallbackIndex, 0, static_cast<int>(devs.size()) - 1);
-	}
-	return fallbackIndex;
+	return -1;
 }
 
 std::string VideoHub::deviceName(int deviceIndex) {
@@ -138,6 +143,12 @@ std::shared_ptr<WebcamFeed> VideoHub::openWebcam(int deviceIndex, int preferW, i
 		const auto* prefs = liveVideoSettings();
 		preferW = (prefs && prefs->captureWidth > 0) ? prefs->captureWidth : 640;
 		preferH = (prefs && prefs->captureHeight > 0) ? prefs->captureHeight : 480;
+	}
+	if (deviceIndex < 0) {
+		if (error) {
+			*error = "camera not connected";
+		}
+		return nullptr;
 	}
 	std::shared_ptr<SharedWebcam> dev;
 	{

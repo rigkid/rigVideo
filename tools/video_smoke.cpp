@@ -150,31 +150,32 @@ int runRoundtrip() {
 		std::vector<uint8_t> rgba;
 		int w = 0;
 		int h = 0;
+		rigkit::video::FrameLayout layout = rigkit::video::FrameLayout::Rgba;
 		if (!dec.open(path)) {
 			rc = fail(("open: " + dec.lastError()).c_str());
 		} else if (dec.duration() < 0.8 || dec.duration() > 1.3) {
 			rc = fail("duration out of range");
-		} else if (!dec.update(0.f, false, rgba, w, h)) {
+		} else if (!dec.update(0.f, false, rgba, w, h, layout)) {
 			rc = fail("first frame decode");
 		} else if (w != kW || h != kH) {
 			rc = fail("frame size mismatch");
 		} else if (rgba.size() != static_cast<size_t>(kW) * kH * 4) {
 			rc = fail("rgba size mismatch");
+		} else if (layout != rigkit::video::FrameLayout::Bgra) {
+			rc = fail("expected BGRA output");
 		} else {
-			// Channel order + orientation: blue rises along x, green rises along y.
+			// BGRA memory: blue rises along x, green rises along y. Alpha is padding.
 			const uint8_t* topRight = &rgba[4 * (kW - 1)];
 			const uint8_t* bottomLeft = &rgba[static_cast<size_t>(kH - 1) * kW * 4];
-			if (!approx(topRight[2], 255) || !approx(topRight[1], 0)) {
+			if (!approx(topRight[0], 255) || !approx(topRight[1], 0)) {
 				rc = fail("channel order (blue gradient along x)");
-			} else if (!approx(bottomLeft[1], 255) || !approx(bottomLeft[2], 0)) {
+			} else if (!approx(bottomLeft[1], 255) || !approx(bottomLeft[0], 0)) {
 				rc = fail("orientation (green gradient along y)");
-			} else if (topRight[3] != 255) {
-				rc = fail("alpha must be opaque");
 			}
 		}
 		if (rc == 0) {
 			int frames = 1;
-			while (dec.update(0.f, false, rgba, w, h)) {
+			while (dec.update(0.f, false, rgba, w, h, layout)) {
 				++frames;
 				if (frames > kFrames * 2) {
 					rc = fail("no end of stream");
@@ -184,7 +185,7 @@ int runRoundtrip() {
 			if (rc == 0 && frames < kFrames - 5) {
 				rc = fail("too few frames decoded");
 			}
-			if (rc == 0 && !dec.update(0.f, true, rgba, w, h)) {
+			if (rc == 0 && !dec.update(0.f, true, rgba, w, h, layout)) {
 				rc = fail("loop wrap after end of stream");
 			}
 			if (rc == 0) {

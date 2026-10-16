@@ -58,12 +58,14 @@ add_library(${PACK_NAME} STATIC
 	src/WebcamCapture.h
 	src/VideoDecoder.cpp
 	src/VideoDecoder.h
+	src/VideoFileIo.cpp
+	src/VideoFileIo.h
 	src/VideoHub.cpp
 	src/VideoHub.h
 )
 target_link_libraries(${PACK_NAME} PUBLIC rigkit)
 if(WIN32)
-	target_link_libraries(${PACK_NAME} PRIVATE vfw32 mf mfplat mfreadwrite mfuuid ole32)
+	target_link_libraries(${PACK_NAME} PRIVATE vfw32 mf mfplat mfreadwrite mfuuid ole32 cfgmgr32)
 endif()
 if(_rigvideo_has_ffmpeg)
 	target_compile_definitions(${PACK_NAME} PRIVATE RIGVIDEO_HAS_FFMPEG=1)

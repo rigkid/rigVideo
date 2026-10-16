@@ -36,7 +36,7 @@ class SharedWebcam {
 	 * shared cache. Returns false when this consumer already saw the frame.
 	 */
 	bool latest(uint64_t& lastSeenSeq, std::vector<uint8_t>& pixels, int& w, int& h,
-				bool& isBgra);
+				FrameLayout& layout);
 
   private:
 	WebcamCapture m_cap;
@@ -44,7 +44,7 @@ class SharedWebcam {
 	std::vector<uint8_t> m_frame;
 	int m_w = 0;
 	int m_h = 0;
-	bool m_bgra = false;
+	FrameLayout m_layout = FrameLayout::Rgba;
 	uint64_t m_seq = 0;
 };
 
@@ -57,10 +57,10 @@ class WebcamFeed {
   public:
 	explicit WebcamFeed(std::shared_ptr<SharedWebcam> dev) : m_dev(std::move(dev)) {}
 
-	/** @brief Newest frame as RGBA (converts when the backend delivers BGRA). */
+	/** @brief Newest frame as RGBA. Unpacks only when the device did not deliver RGBA. */
 	bool grab(std::vector<uint8_t>& rgba, int& w, int& h);
-	/** @brief Newest frame, possibly BGRA (desktop GL can upload directly). */
-	bool grab(std::vector<uint8_t>& pixels, int& w, int& h, bool& isBgra);
+	/** @brief Newest frame in the device layout (no channel walk). */
+	bool grab(std::vector<uint8_t>& pixels, int& w, int& h, FrameLayout& layout);
 
 	bool isOpen() const { return m_dev && m_dev->isOpen(); }
 	int width() const { return m_dev ? m_dev->width() : 0; }
@@ -90,8 +90,9 @@ class VideoHub {
 
 	/**
 	 * @brief Live index for a saved device identity.
-	 * @details Exact name match wins; otherwise `fallbackIndex` (clamped to
-	 * the device count when possible).
+	 * @details Re-enumerates first. Exact name match wins. A named camera that
+	 * is not plugged in returns -1 — never another device. `fallbackIndex` is
+	 * used only when `name` is empty, and only if that index is still live.
 	 */
 	int resolveDevice(const std::string& name, int fallbackIndex);
 

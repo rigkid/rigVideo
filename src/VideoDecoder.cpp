@@ -1,6 +1,7 @@
 #include "VideoDecoder.h"
 
 #include <algorithm>
+#include <cstring>
 #include <spdlog/spdlog.h>
 
 #if defined(RIGVIDEO_HAS_FFMPEG)
@@ -37,18 +38,20 @@ VideoDecoder::~VideoDecoder() {
 	close();
 }
 
-bool VideoDecoder::update(float dt, bool loop, std::vector<uint8_t>& rgba, int& w, int& h) {
+bool VideoDecoder::update(float dt, bool loop, std::vector<uint8_t>& pixels, int& w, int& h,
+						  FrameLayout& layout) {
 	if (!m_open) {
 		return false;
 	}
+	layout = FrameLayout::Rgba;
 	auto pull = [&]() -> bool {
-		if (decodeNext(rgba, w, h)) {
+		if (decodeNext(pixels, w, h, layout)) {
 			return true;
 		}
 		if (!loop) {
 			return false;
 		}
-		return seek(0.0) && decodeNext(rgba, w, h);
+		return seek(0.0) && decodeNext(pixels, w, h, layout);
 	};
 	if (dt <= 0.f) {
 		return pull();
@@ -63,6 +66,36 @@ bool VideoDecoder::update(float dt, bool loop, std::vector<uint8_t>& rgba, int& 
 		got = true;
 	}
 	return got;
+}
+
+bool VideoDecoder::readAt(double seconds, std::vector<uint8_t>& pixels, int& w, int& h,
+						  FrameLayout& layout) {
+	if (!m_open) {
+		return false;
+	}
+	if (m_duration > 0.0) {
+		seconds = std::clamp(seconds, 0.0, std::max(0.0, m_duration - m_frameStep * 0.5));
+	}
+	if (seconds < 0.0) {
+		seconds = 0.0;
+	}
+	if (!seek(seconds) && !seek(0.0)) {
+		return false;
+	}
+	int guard = 0;
+	while (guard++ < 180) {
+		if (!decodeNext(pixels, w, h, layout)) {
+			return !pixels.empty();
+		}
+		if (m_time + m_frameStep * 0.5 >= seconds) {
+			return true;
+		}
+	}
+	return !pixels.empty();
+}
+
+bool VideoDecoder::seekTo(double seconds) {
+	return seek(seconds);
 }
 
 #if defined(RIGVIDEO_HAS_FFMPEG)
@@ -242,7 +275,7 @@ bool VideoDecoder::seek(double seconds) {
 	return true;
 }
 
-bool VideoDecoder::decodeNext(std::vector<uint8_t>& rgba, int& w, int& h) {
+bool VideoDecoder::decodeNext(std::vector<uint8_t>& rgba, int& w, int& h, FrameLayout& layout) {
 	AVFormatContext* fmt = static_cast<AVFormatContext*>(m_fmt);
 	AVCodecContext* ctx = static_cast<AVCodecContext*>(m_codec);
 	AVFrame* frame = static_cast<AVFrame*>(m_frame);
@@ -288,12 +321,12 @@ bool VideoDecoder::decodeNext(std::vector<uint8_t>& rgba, int& w, int& h) {
 			m_w = frame->width;
 			m_h = frame->height;
 			m_srcFmt = frame->format;
-			const int bufSize = av_image_get_buffer_size(AV_PIX_FMT_RGBA, m_w, m_h, 1);
+			const int bufSize = av_image_get_buffer_size(AV_PIX_FMT_BGRA, m_w, m_h, 1);
 			uint8_t* buf = static_cast<uint8_t*>(av_malloc(static_cast<size_t>(bufSize)));
-			av_image_fill_arrays(frameRgba->data, frameRgba->linesize, buf, AV_PIX_FMT_RGBA, m_w,
+			av_image_fill_arrays(frameRgba->data, frameRgba->linesize, buf, AV_PIX_FMT_BGRA, m_w,
 								 m_h, 1);
 			m_sws = sws_getContext(m_w, m_h, static_cast<AVPixelFormat>(m_srcFmt), m_w, m_h,
-								   AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+								   AV_PIX_FMT_BGRA, SWS_BILINEAR, nullptr, nullptr, nullptr);
 			if (!m_sws) {
 				m_error = "sws_getContext failed";
 				return false;
@@ -309,6 +342,7 @@ bool VideoDecoder::decodeNext(std::vector<uint8_t>& rgba, int& w, int& h) {
 		}
 		w = m_w;
 		h = m_h;
+		layout = FrameLayout::Bgra;
 		if (frame->best_effort_timestamp != AV_NOPTS_VALUE) {
 			m_time = frame->best_effort_timestamp * av_q2d(fmt->streams[m_stream]->time_base);
 		} else {
@@ -499,7 +533,7 @@ bool VideoDecoder::seek(double seconds) {
 	return true;
 }
 
-bool VideoDecoder::decodeNext(std::vector<uint8_t>& rgba, int& w, int& h) {
+bool VideoDecoder::decodeNext(std::vector<uint8_t>& rgba, int& w, int& h, FrameLayout& layout) {
 	auto* reader = static_cast<IMFSourceReader*>(m_fmt);
 	if (!reader) {
 		return false;
@@ -537,20 +571,20 @@ bool VideoDecoder::decodeNext(std::vector<uint8_t>& rgba, int& w, int& h) {
 				const size_t absStride = static_cast<size_t>(stride < 0 ? -stride : stride);
 				// Bottom-up (negative stride) rows run last-to-first in the buffer.
 				if (len >= absStride * static_cast<size_t>(m_h)) {
-					rgba.resize(static_cast<size_t>(m_w) * m_h * 4);
+					// RGB32 is BGRX. Copy rows (flip if bottom-up). Alpha stays 0;
+					// the GL upload swizzle treats it as opaque.
+					rgba.resize(static_cast<size_t>(m_w) * static_cast<size_t>(m_h) * 4u);
+					const bool bottomUp = stride < 0;
 					for (int y = 0; y < m_h; ++y) {
-						const BYTE* src =
-							data + absStride * static_cast<size_t>(stride < 0 ? m_h - 1 - y : y);
-						uint8_t* dst = rgba.data() + static_cast<size_t>(y) * m_w * 4;
-						for (int x = 0; x < m_w; ++x) {
-							dst[4 * x + 0] = src[4 * x + 2]; // RGB32 is BGRX in memory
-							dst[4 * x + 1] = src[4 * x + 1];
-							dst[4 * x + 2] = src[4 * x + 0];
-							dst[4 * x + 3] = 255;
-						}
+						const int sy = bottomUp ? (m_h - 1 - y) : y;
+						const BYTE* src = data + absStride * static_cast<size_t>(sy);
+						std::memcpy(rgba.data() +
+										static_cast<size_t>(y) * static_cast<size_t>(m_w) * 4u,
+									src, static_cast<size_t>(m_w) * 4u);
 					}
 					w = m_w;
 					h = m_h;
+					layout = FrameLayout::Bgra;
 					ok = true;
 				}
 				buf->Unlock();
@@ -582,7 +616,7 @@ void VideoDecoder::close() {
 	m_w = m_h = 0;
 }
 
-bool VideoDecoder::decodeNext(std::vector<uint8_t>&, int&, int&) {
+bool VideoDecoder::decodeNext(std::vector<uint8_t>&, int&, int&, FrameLayout&) {
 	return false;
 }
 

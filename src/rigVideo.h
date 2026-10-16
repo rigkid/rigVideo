@@ -3,6 +3,8 @@
 #include "core/pack/IPack.h"
 #include "VideoSettings.h"
 
+#include <chrono>
+
 namespace rigkit {
 
 /**
@@ -24,7 +26,13 @@ class rigVideo : public IPack {
 	const video::VideoSettings& settings() const { return m_settings; }
 
   private:
+	void enumerateCameras(bool force = false);
+	void applyPrefs();
+
 	video::VideoSettings m_settings;
+	std::vector<std::string> m_cameraNames;	 ///< "First camera" + live device names.
+	std::vector<const char*> m_cameraLabels; ///< Stable pointers for the prefs combo.
+	std::chrono::steady_clock::time_point m_lastCameraEnum{};
 };
 
 } // namespace rigkit

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "FrameLayout.h"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -23,15 +25,31 @@ class VideoDecoder {
 	void close();
 	bool isOpen() const { return m_open; }
 
-	/** @brief Advance by dt seconds and decode the current frame into RGBA. */
-	bool update(float dt, bool loop, std::vector<uint8_t>& rgba, int& w, int& h);
+	/**
+	 * @brief Advance by dt seconds and decode the current frame.
+	 * @param layout BGRA when the decoder emitted MF/swscale BGRA (upload with GL_BGRA).
+	 */
+	bool update(float dt, bool loop, std::vector<uint8_t>& pixels, int& w, int& h,
+				FrameLayout& layout);
 
+	/**
+	 * @brief Seek to `seconds` and decode the nearest frame.
+	 * @details Keyframe seek, then decode forward. For filmstrip / stills, not the hot path.
+	 */
+	bool readAt(double seconds, std::vector<uint8_t>& pixels, int& w, int& h, FrameLayout& layout);
+
+	/** @brief Seek without decoding. Prefer `readAt` when you need a frame. */
+	bool seekTo(double seconds);
+
+	int width() const { return m_w; }
+	int height() const { return m_h; }
+	double fps() const { return m_frameStep > 0.0 ? 1.0 / m_frameStep : 0.0; }
 	double duration() const { return m_duration; }
 	double time() const { return m_time; }
 	const std::string& lastError() const { return m_error; }
 
   private:
-	bool decodeNext(std::vector<uint8_t>& rgba, int& w, int& h);
+	bool decodeNext(std::vector<uint8_t>& pixels, int& w, int& h, FrameLayout& layout);
 	bool seek(double seconds);
 
 	bool m_open = false;

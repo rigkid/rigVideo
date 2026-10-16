@@ -1,5 +1,7 @@
 #pragma once
 
+#include "FrameLayout.h"
+
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -22,9 +24,7 @@ struct WebcamMode {
 	int height = 0;
 	float fps = 0.f;
 
-	bool operator==(const WebcamMode& o) const {
-		return width == o.width && height == o.height;
-	}
+	bool operator==(const WebcamMode& o) const { return width == o.width && height == o.height; }
 };
 
 /**
@@ -56,17 +56,19 @@ class WebcamCapture {
 
 	/**
 	 * @brief Take the newest captured frame as RGBA (size w*h*4).
+	 * @details Unpacks on the caller thread when the device did not deliver RGBA.
+	 * Prefer the layout overload for upload.
 	 * @return false when no frame has arrived since the last call.
 	 */
 	bool grab(std::vector<uint8_t>& rgba, int& w, int& h);
 
 	/**
-	 * @brief Take the newest captured frame; may be tightly packed top-down BGRA (MF).
+	 * @brief Take the newest captured frame without converting it.
 	 * @details Never blocks on the device - the capture thread owns the device wait, so a
 	 * miss means "no new frame yet" and the caller should keep showing the previous one.
-	 * @param isBgra Set true when `pixels` is BGRA8 (desktop GL can upload directly).
+	 * @param layout How `pixels` is packed. BGRA/BGR upload directly; YUV expands on the GPU.
 	 */
-	bool grab(std::vector<uint8_t>& pixels, int& w, int& h, bool& isBgra);
+	bool grab(std::vector<uint8_t>& pixels, int& w, int& h, FrameLayout& layout);
 
 	/** @brief Block until the first frame lands, so open() can report real dimensions. */
 	bool waitForFirstFrame(int timeoutMs);
@@ -83,7 +85,7 @@ class WebcamCapture {
 	bool openBackend(int deviceIndex, int preferW, int preferH);
 	void closeBackend();
 	/** @brief One device read. Blocks until the camera produces a frame. */
-	bool grabBlocking(std::vector<uint8_t>& pixels, int& w, int& h, bool& isBgra);
+	bool grabBlocking(std::vector<uint8_t>& pixels, int& w, int& h, FrameLayout& layout);
 
 	void startCapture();
 	void stopCapture();
@@ -105,26 +107,39 @@ class WebcamCapture {
 	std::vector<uint8_t> m_latest;
 	int m_latestW = 0;
 	int m_latestH = 0;
-	bool m_latestBgra = false;
+	FrameLayout m_latestLayout = FrameLayout::Rgba;
 	bool m_freshFrame = false;
 	bool m_everFrame = false;
+	bool m_grabErrorLogged = false;
+	/// Set when the device rejects streaming. The capture thread must not call into it again.
+	std::atomic<bool> m_mfReadFailed{false};
 
 #ifdef _WIN32
 	bool openMf(int deviceIndex, int preferW, int preferH);
 	bool openVfw(int deviceIndex, int preferW, int preferH);
 	void closeMf();
 	void closeVfw();
-	bool grabMf(std::vector<uint8_t>& pixels, int& w, int& h, bool& isBgra);
+	bool grabMf(std::vector<uint8_t>& pixels, int& w, int& h, FrameLayout& layout);
 	/** @brief Re-latch frame size and stride from the reader's current media type. */
 	bool refreshMfFormat();
-	bool grabVfw(std::vector<uint8_t>& pixels, int& w, int& h, bool& isBgra);
+	bool grabVfw(std::vector<uint8_t>& pixels, int& w, int& h, FrameLayout& layout);
 
 	void* m_mfReader = nullptr; ///< IMFSourceReader*
+	void* m_mfSource =
+		nullptr; ///< IMFMediaSource* — shut down on close so the driver releases the camera
+	void* m_mfPump = nullptr; ///< Async read callback. Reads must not block the capture thread.
+	bool m_skipVfw = false;	  ///< RealSense's VFW path hangs the UI thread
+	bool m_mfListed = false;  ///< Media Foundation enumerated this device. VFW indices differ and
+							  ///< pop a system dialog.
+	std::string m_deviceLabel;
+	std::string m_portHint;
 	void* m_hwnd = nullptr;
 	void* m_capData = nullptr;
 	bool m_useMf = false;
 	int m_mfStride = 0; ///< Cached MF_MT_DEFAULT_STRIDE (bytes; may be negative)
 	bool m_mfBottomUp = false;
+	/// Output layout after media-type negotiation. 0 = unset; see MfPix in the .cpp.
+	int m_mfPix = 0;
 #else
 	int m_fd = -1;
 	void* m_buffers = nullptr;
