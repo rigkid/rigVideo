@@ -1,8 +1,22 @@
 #include "VideoDecoder.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstring>
 #include <spdlog/spdlog.h>
+#include <utility>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <objbase.h>
+#endif
 
 #if defined(RIGVIDEO_HAS_FFMPEG)
 extern "C" {
@@ -26,6 +40,15 @@ extern "C" {
 namespace rigkit {
 namespace video {
 
+int VideoDecoder::ioInterrupt(void* opaque) {
+	auto* self = static_cast<VideoDecoder*>(opaque);
+	if (!self->m_run.load(std::memory_order_relaxed) ||
+		self->m_cancelIo.load(std::memory_order_relaxed)) {
+		return 1;
+	}
+	return 0;
+}
+
 bool videoDecodeAvailable() {
 #if defined(RIGVIDEO_HAS_FFMPEG) || defined(_WIN32)
 	return true;
@@ -38,34 +61,353 @@ VideoDecoder::~VideoDecoder() {
 	close();
 }
 
-bool VideoDecoder::update(float dt, bool loop, std::vector<uint8_t>& pixels, int& w, int& h,
-						  FrameLayout& layout) {
+bool VideoDecoder::open(const std::string& path) {
+	close();
+	m_error.clear();
+	m_path = path;
+	m_remote = path.rfind("http://", 0) == 0 || path.rfind("https://", 0) == 0;
+	m_cancelIo.store(false);
+	m_run.store(true);
+	std::promise<bool> opened;
+	auto fut = opened.get_future();
+	m_thread = std::thread([this, path, opened = std::move(opened)]() mutable {
+#if defined(_WIN32)
+		const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		const bool comOwned = SUCCEEDED(hr);
+#endif
+		bool ok = false;
+		try {
+			ok = openBackend(path);
+		} catch (...) {
+			ok = false;
+		}
+		opened.set_value(ok);
+		if (ok) {
+			// First sample starts now. Waiting for the host tick left a blank canvas
+			// on screen for the whole time the open read took.
+			m_playing.store(true);
+			pump();
+		} else {
+			closeBackend();
+		}
+#if defined(_WIN32)
+		if (comOwned) {
+			CoUninitialize();
+		}
+#endif
+	});
+	const bool ok = fut.get();
+	if (!ok && m_thread.joinable()) {
+		m_thread.join();
+	}
+	return ok;
+}
+
+void VideoDecoder::close() {
+	m_playing.store(false);
+	m_cancelIo.store(true);
+	m_run.store(false);
+	m_cv.notify_all();
+	const bool threaded = m_thread.joinable();
+	if (threaded) {
+		m_thread.join();
+	} else {
+		closeBackend();
+	}
+	m_open = false;
+	m_hasPending = false;
+	m_haveTime = false;
+	m_pending.clear();
+	m_pendingW = m_pendingH = 0;
+	m_target = 0.0;
+	m_lastDecoded = -1.0;
+	m_wantSeek = false;
+	m_presentSeek = false;
+	m_remote = false;
+	m_cancelIo.store(false);
+	m_jobPending.store(false);
+}
+
+void VideoDecoder::pump() {
+	while (m_run.load()) {
+		std::function<bool()> job;
+		std::promise<bool>* prom = nullptr;
+		bool doSeek = false;
+		double seekTarget = 0.0;
+		{
+			std::unique_lock<std::mutex> lock(m_mu);
+			m_cv.wait(lock, [&] {
+				const double gap = m_target - m_lastDecoded;
+				const bool behind = m_playing.load() && m_lastDecoded >= 0.0 &&
+									gap > m_frameStep * 0.5;
+				// A stream that is seconds behind must not decode that gap in one burst.
+				// One frame at a time, when the caller has taken the last one.
+				const bool catchUp = behind && m_hasPending && !(m_remote && gap > 0.5);
+				const bool needFrame = m_playing.load() && !m_hasPending;
+				return !m_run.load() || static_cast<bool>(m_job) || m_wantSeek || needFrame ||
+					   catchUp;
+			});
+			if (!m_run.load() && !m_job) {
+				break;
+			}
+		if (m_job) {
+			job = std::move(m_job);
+			prom = m_jobPromise;
+			m_jobPromise = nullptr;
+			m_jobPending.store(false);
+		} else if (m_wantSeek) {
+				m_wantSeek = false;
+				doSeek = true;
+				seekTarget = m_target;
+				m_hasPending = false;
+				m_pending.clear();
+				m_lastDecoded = -1.0;
+			}
+		}
+		if (job) {
+			{
+				std::lock_guard<std::mutex> lock(m_mu);
+				m_hasPending = false;
+				m_pending.clear();
+				m_lastDecoded = -1.0;
+			}
+			m_cancelIo.store(false);
+			bool ok = false;
+			try {
+				ok = job();
+			} catch (...) {
+				ok = false;
+			}
+			if (prom) {
+				prom->set_value(ok);
+			}
+			continue;
+		}
+		if (doSeek) {
+			// Seek on this thread. The caller already returned. A network stream
+			// publishes the first frame and keeps playing; walking a GOP over HTTP
+			// is what froze the window.
+			m_cancelIo.store(false);
+			const bool sought = seek(seekTarget);
+			const int limit = m_remote ? 1 : 240;
+			std::vector<uint8_t> walked;
+			int ww = 0;
+			int wh = 0;
+			FrameLayout wl = FrameLayout::Rgba;
+			bool have = false;
+			if (sought) {
+				for (int i = 0; i < limit; ++i) {
+					{
+						std::lock_guard<std::mutex> lock(m_mu);
+						if (m_wantSeek || !m_run.load() || m_jobPending.load()) {
+							have = false;
+							break;
+						}
+					}
+					m_cancelIo.store(false);
+					std::vector<uint8_t> next;
+					int nw = 0;
+					int nh = 0;
+					FrameLayout nl = FrameLayout::Rgba;
+					if (!decodeNext(next, nw, nh, nl)) {
+						break;
+					}
+					walked.swap(next);
+					ww = nw;
+					wh = nh;
+					wl = nl;
+					have = true;
+					if (m_remote || m_time + m_frameStep * 0.5 >= seekTarget) {
+						break;
+					}
+				}
+			}
+			if (have) {
+				std::lock_guard<std::mutex> lock(m_mu);
+				if (!m_wantSeek) {
+					m_pending.swap(walked);
+					m_pendingW = ww;
+					m_pendingH = wh;
+					m_pendingLayout = wl;
+					m_pendingTime = m_time;
+					m_lastDecoded = m_time;
+					m_hasPending = true;
+					m_presentSeek = true;
+				}
+			}
+			continue;
+		}
+
+		std::vector<uint8_t> frame;
+		int fw = 0;
+		int fh = 0;
+		FrameLayout fl = FrameLayout::Rgba;
+		m_cancelIo.store(false);
+		bool ok = decodeNext(frame, fw, fh, fl);
+		if (!ok) {
+			bool abandon = false;
+			{
+				std::lock_guard<std::mutex> lock(m_mu);
+				abandon = m_wantSeek || m_jobPending.load();
+			}
+			if (abandon || !m_run.load()) {
+				continue;
+			}
+		}
+		if (!ok && m_loop.load()) {
+			m_cancelIo.store(false);
+			ok = seek(0.0) && decodeNext(frame, fw, fh, fl);
+		}
+		if (!ok) {
+			std::unique_lock<std::mutex> lock(m_mu);
+			m_cv.wait_for(lock, std::chrono::milliseconds(20), [&] {
+				return !m_run.load() || static_cast<bool>(m_job) || m_wantSeek;
+			});
+			continue;
+		}
+		{
+			std::lock_guard<std::mutex> lock(m_mu);
+			m_pending.swap(frame);
+			m_pendingW = fw;
+			m_pendingH = fh;
+			m_pendingLayout = fl;
+			m_pendingTime = m_time;
+			m_lastDecoded = m_time;
+			m_hasPending = true;
+			m_presentSeek = false;
+		}
+	}
+	{
+		std::promise<bool>* prom = nullptr;
+		{
+			std::lock_guard<std::mutex> lock(m_mu);
+			m_job = nullptr;
+			prom = m_jobPromise;
+			m_jobPromise = nullptr;
+		}
+		if (prom) {
+			prom->set_value(false);
+		}
+	}
+	closeBackend();
+}
+
+bool VideoDecoder::onWorker(const std::function<bool()>& fn) {
+	if (!m_thread.joinable()) {
+		return fn();
+	}
+	if (std::this_thread::get_id() == m_thread.get_id()) {
+		return fn();
+	}
+	std::promise<bool> done;
+	auto fut = done.get_future();
+	{
+		std::lock_guard<std::mutex> lock(m_mu);
+		m_job = fn;
+		m_jobPromise = &done;
+		m_jobPending.store(true);
+		m_cancelIo.store(true);
+	}
+	m_cv.notify_one();
+	return fut.get();
+}
+
+bool VideoDecoder::takePending(std::vector<uint8_t>& pixels, int& w, int& h, FrameLayout& layout) {
+	{
+		std::lock_guard<std::mutex> lock(m_mu);
+		if (!m_hasPending) {
+			return false;
+		}
+		// Hold a frame the clock has not reached yet (slow rates, pause).
+		// A seek result is the frame the scrub asked for; show it even when the
+		// sample time sits a little after the playhead.
+		if (!m_presentSeek && m_pendingTime > m_target + m_frameStep * 0.5) {
+			return false;
+		}
+		pixels.swap(m_pending);
+		w = m_pendingW;
+		h = m_pendingH;
+		layout = m_pendingLayout;
+		m_time = m_pendingTime;
+		m_hasPending = false;
+		m_presentSeek = false;
+	}
+	m_cv.notify_one();
+	return w > 0 && h > 0 && !pixels.empty();
+}
+
+void VideoDecoder::follow(double mediaTime, bool loop, bool playing, bool forceSeek) {
+	if (!m_open) {
+		return;
+	}
+	if (mediaTime < 0.0) {
+		mediaTime = 0.0;
+	}
+	m_loop.store(loop);
+	{
+		std::lock_guard<std::mutex> lock(m_mu);
+		const double prev = m_target;
+		m_target = mediaTime;
+		// A stream seek is only the explicit scrub. A drag that rewrites the
+		// playhead must not call into the HTTP reader; that read blocks, and
+		// catching up afterwards decodes the whole gap before the window draws.
+		const bool jump = !m_remote && std::abs(mediaTime - prev) > 1.0;
+		if (forceSeek || jump) {
+			m_wantSeek = true;
+			if (m_remote) {
+				m_cancelIo.store(true);
+			}
+		}
+	}
+	m_playing.store(playing);
+	m_cv.notify_one();
+}
+
+bool VideoDecoder::takeFrame(std::vector<uint8_t>& pixels, int& w, int& h, FrameLayout& layout) {
 	if (!m_open) {
 		return false;
 	}
-	layout = FrameLayout::Rgba;
-	auto pull = [&]() -> bool {
-		if (decodeNext(pixels, w, h, layout)) {
-			return true;
-		}
-		if (!loop) {
-			return false;
-		}
-		return seek(0.0) && decodeNext(pixels, w, h, layout);
-	};
+	return takePending(pixels, w, h, layout);
+}
+
+bool VideoDecoder::update(float dt, bool loop, std::vector<uint8_t>& pixels, int& w, int& h,
+						  FrameLayout& layout, bool playing, float rate) {
+	if (!m_open) {
+		return false;
+	}
 	if (dt <= 0.f) {
-		return pull();
+		return onWorker([&] {
+			if (decodeNext(pixels, w, h, layout)) {
+				return true;
+			}
+			if (!loop) {
+				return false;
+			}
+			return seek(0.0) && decodeNext(pixels, w, h, layout);
+		});
 	}
-	const double target = m_time + static_cast<double>(dt);
-	bool got = false;
-	int guard = 0;
-	while (m_time < target && guard++ < 8) {
-		if (!pull()) {
-			return got;
+	if (!(rate > 0.f)) {
+		rate = 0.f;
+	} else if (rate > 4.f) {
+		rate = 4.f;
+	}
+	double target = 0.0;
+	{
+		std::lock_guard<std::mutex> lock(m_mu);
+		target = m_target + static_cast<double>(dt) * static_cast<double>(rate);
+	}
+	if (m_duration > 0.0) {
+		if (loop) {
+			while (target >= m_duration) {
+				target -= m_duration;
+			}
+		} else if (target >= m_duration) {
+			target = std::max(0.0, m_duration - m_frameStep);
+			playing = false;
 		}
-		got = true;
 	}
-	return got;
+	follow(target, loop, playing && rate > 0.f, false);
+	return takePending(pixels, w, h, layout);
 }
 
 bool VideoDecoder::readAt(double seconds, std::vector<uint8_t>& pixels, int& w, int& h,
@@ -73,6 +415,11 @@ bool VideoDecoder::readAt(double seconds, std::vector<uint8_t>& pixels, int& w, 
 	if (!m_open) {
 		return false;
 	}
+	return onWorker([&] { return readAtUnlocked(seconds, pixels, w, h, layout); });
+}
+
+bool VideoDecoder::readAtUnlocked(double seconds, std::vector<uint8_t>& pixels, int& w, int& h,
+								  FrameLayout& layout) {
 	if (m_duration > 0.0) {
 		seconds = std::clamp(seconds, 0.0, std::max(0.0, m_duration - m_frameStep * 0.5));
 	}
@@ -95,21 +442,61 @@ bool VideoDecoder::readAt(double seconds, std::vector<uint8_t>& pixels, int& w, 
 }
 
 bool VideoDecoder::seekTo(double seconds) {
-	return seek(seconds);
+	if (!m_open) {
+		return false;
+	}
+	return onWorker([this, seconds] { return seek(seconds); });
+}
+
+bool VideoDecoder::parkAtStart() {
+	if (!m_open) {
+		return false;
+	}
+	m_playing.store(false);
+	m_loop.store(false);
+	return onWorker([this] { return seek(0.0); });
+}
+
+bool VideoDecoder::readNext(std::vector<uint8_t>& pixels, int& w, int& h, FrameLayout& layout) {
+	if (!m_open) {
+		return false;
+	}
+	m_playing.store(false);
+	return onWorker([&] { return decodeNext(pixels, w, h, layout); });
 }
 
 #if defined(RIGVIDEO_HAS_FFMPEG)
 
-bool VideoDecoder::open(const std::string& path) {
-	close();
+bool VideoDecoder::openBackend(const std::string& path) {
 	m_path = path;
 	m_error.clear();
+	m_haveTime = false;
 
-	AVFormatContext* fmt = nullptr;
-	if (avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0) {
+	AVFormatContext* fmt = avformat_alloc_context();
+	if (!fmt) {
+		m_error = "avformat_alloc_context failed";
+		return false;
+	}
+	fmt->interrupt_callback.callback = &VideoDecoder::ioInterrupt;
+	fmt->interrupt_callback.opaque = this;
+	AVDictionary* opts = nullptr;
+	const bool http = path.rfind("http://", 0) == 0 || path.rfind("https://", 0) == 0;
+	if (http) {
+		// YouTube throttles players that do not look like a browser.
+		av_dict_set(&opts, "user_agent",
+					"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+					"(KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
+					0);
+		av_dict_set(&opts, "reconnect", "1", 0);
+		av_dict_set(&opts, "reconnect_streamed", "1", 0);
+		av_dict_set(&opts, "multiple_requests", "1", 0);
+	}
+	if (avformat_open_input(&fmt, path.c_str(), nullptr, &opts) < 0) {
+		av_dict_free(&opts);
 		m_error = "avformat_open_input failed";
 		return false;
 	}
+	av_dict_free(&opts);
 	if (avformat_find_stream_info(fmt, nullptr) < 0) {
 		m_error = "avformat_find_stream_info failed";
 		avformat_close_input(&fmt);
@@ -219,7 +606,7 @@ bool VideoDecoder::open(const std::string& path) {
 	return true;
 }
 
-void VideoDecoder::close() {
+void VideoDecoder::closeBackend() {
 	if (m_sws) {
 		sws_freeContext(static_cast<SwsContext*>(m_sws));
 		m_sws = nullptr;
@@ -256,6 +643,7 @@ void VideoDecoder::close() {
 	m_open = false;
 	m_stream = -1;
 	m_srcFmt = -1;
+	m_haveTime = false;
 	m_w = m_h = 0;
 	m_time = m_duration = 0.0;
 }
@@ -272,6 +660,7 @@ bool VideoDecoder::seek(double seconds) {
 	}
 	avcodec_flush_buffers(ctx);
 	m_time = seconds;
+	m_haveTime = false;
 	return true;
 }
 
@@ -354,6 +743,14 @@ bool VideoDecoder::decodeNext(std::vector<uint8_t>& rgba, int& w, int& h, FrameL
 
 #elif defined(_WIN32) // Media Foundation
 
+#include <mfapi.h>
+#include <mferror.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <propkey.h>
+#include <propsys.h>
+#include <propvarutil.h>
+
 namespace {
 
 bool ensureMfStarted() {
@@ -398,7 +795,8 @@ template <typename T> void safeRelease(T*& p) {
 }
 
 /// Read frame size, row stride, and frame step from the reader's current output type.
-bool readOutputFormat(IMFSourceReader* reader, int& w, int& h, int& stride, double& frameStep) {
+bool readOutputFormat(IMFSourceReader* reader, int& w, int& h, int& stride, double& frameStep,
+					  bool& nv12) {
 	IMFMediaType* type = nullptr;
 	if (FAILED(reader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
 										   &type)) ||
@@ -412,10 +810,12 @@ bool readOutputFormat(IMFSourceReader* reader, int& w, int& h, int& stride, doub
 	if (ok) {
 		w = static_cast<int>(uw);
 		h = static_cast<int>(uh);
+		GUID subtype = {};
+		nv12 = SUCCEEDED(type->GetGUID(MF_MT_SUBTYPE, &subtype)) && subtype == MFVideoFormat_NV12;
 		UINT32 s = 0;
 		stride = SUCCEEDED(type->GetUINT32(MF_MT_DEFAULT_STRIDE, &s))
 					 ? static_cast<int>(static_cast<INT32>(s))
-					 : w * 4;
+					 : (nv12 ? w : w * 4);
 		UINT32 num = 0;
 		UINT32 den = 0;
 		if (SUCCEEDED(MFGetAttributeRatio(type, MF_MT_FRAME_RATE, &num, &den)) && num > 0 &&
@@ -427,63 +827,269 @@ bool readOutputFormat(IMFSourceReader* reader, int& w, int& h, int& stride, doub
 	return ok;
 }
 
+// YouTube throttles the Media Foundation user-agent. A browser agent keeps the
+// same signed URL at full speed. Buffering is one second so the first sample
+// is not held for the default multi-second window.
+constexpr wchar_t kBrowserUa[] =
+	L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+	L"(KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36";
+
+// MinGW's mfidl.h does not declare these. Same keys as the Windows SDK.
+const GUID kMfBrowserUserAgent = {
+	0x3cb1f28b, 0x0505, 0x4c5d, {0xae, 0x71, 0x0a, 0x55, 0x63, 0x44, 0xef, 0xa1}};
+const GUID kMfPlayerUserAgent = {
+	0x3cb1f292, 0x0505, 0x4c5d, {0xae, 0x71, 0x0a, 0x55, 0x63, 0x44, 0xef, 0xa1}};
+const GUID kMfBufferingTime = {
+	0x3cb1f276, 0x0505, 0x4c5d, {0xae, 0x71, 0x0a, 0x55, 0x63, 0x44, 0xef, 0xa1}};
+
+bool setPropString(IPropertyStore* props, const GUID& id, const wchar_t* value) {
+	if (!props || !value) {
+		return false;
+	}
+	PROPERTYKEY key{};
+	key.fmtid = id;
+	key.pid = 0;
+	PROPVARIANT var;
+	PropVariantInit(&var);
+	if (FAILED(InitPropVariantFromString(value, &var))) {
+		return false;
+	}
+	const HRESULT hr = props->SetValue(key, var);
+	PropVariantClear(&var);
+	return SUCCEEDED(hr);
+}
+
+bool setPropUint64(IPropertyStore* props, const GUID& id, ULONGLONG value) {
+	if (!props) {
+		return false;
+	}
+	PROPERTYKEY key{};
+	key.fmtid = id;
+	key.pid = 0;
+	PROPVARIANT var;
+	PropVariantInit(&var);
+	if (FAILED(InitPropVariantFromUInt64(value, &var))) {
+		return false;
+	}
+	const HRESULT hr = props->SetValue(key, var);
+	PropVariantClear(&var);
+	return SUCCEEDED(hr);
+}
+
+bool readerFromUrl(const std::wstring& url, IMFAttributes* attr, IMFSourceReader*& reader,
+				   IMFMediaSource*& ownedSource) {
+	reader = nullptr;
+	ownedSource = nullptr;
+	const bool http = url.rfind(L"http://", 0) == 0 || url.rfind(L"https://", 0) == 0;
+	if (http) {
+		IPropertyStore* props = nullptr;
+		if (SUCCEEDED(PSCreateMemoryPropertyStore(IID_PPV_ARGS(&props))) && props) {
+			setPropString(props, kMfBrowserUserAgent, kBrowserUa);
+			setPropString(props, kMfPlayerUserAgent, kBrowserUa);
+			setPropUint64(props, kMfBufferingTime, 10000000ull);
+			IMFSourceResolver* resolver = nullptr;
+			if (SUCCEEDED(MFCreateSourceResolver(&resolver)) && resolver) {
+				MF_OBJECT_TYPE objType = MF_OBJECT_INVALID;
+				IUnknown* unk = nullptr;
+				const HRESULT hr = resolver->CreateObjectFromURL(
+					url.c_str(),
+					MF_RESOLUTION_MEDIASOURCE |
+						MF_RESOLUTION_CONTENT_DOES_NOT_HAVE_TO_MATCH_EXTENSION_OR_MIME_TYPE,
+					props, &objType, &unk);
+				if (SUCCEEDED(hr) && unk) {
+					IMFMediaSource* source = nullptr;
+					if (SUCCEEDED(unk->QueryInterface(IID_PPV_ARGS(&source))) && source) {
+						if (SUCCEEDED(MFCreateSourceReaderFromMediaSource(source, attr, &reader)) &&
+							reader) {
+							ownedSource = source;
+							source = nullptr;
+						}
+					}
+					safeRelease(source);
+				}
+				safeRelease(unk);
+			}
+			safeRelease(resolver);
+		}
+		safeRelease(props);
+		if (reader) {
+			return true;
+		}
+	}
+	return SUCCEEDED(MFCreateSourceReaderFromURL(url.c_str(), attr, &reader)) && reader != nullptr;
+}
+
+void selectVideoStream(IMFSourceReader* reader) {
+	reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+	reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), TRUE);
+}
+
+bool setVideoSubtype(IMFSourceReader* reader, const GUID& subtype, bool withNativeSize) {
+	IMFMediaType* want = nullptr;
+	if (FAILED(MFCreateMediaType(&want)) || !want) {
+		return false;
+	}
+	HRESULT hr = want->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+	if (SUCCEEDED(hr)) {
+		hr = want->SetGUID(MF_MT_SUBTYPE, subtype);
+	}
+	if (SUCCEEDED(hr) && withNativeSize) {
+		IMFMediaType* native = nullptr;
+		if (SUCCEEDED(reader->GetNativeMediaType(
+				static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, &native)) &&
+			native) {
+			UINT32 uw = 0;
+			UINT32 uh = 0;
+			if (SUCCEEDED(MFGetAttributeSize(native, MF_MT_FRAME_SIZE, &uw, &uh)) && uw > 0 &&
+				uh > 0) {
+				hr = MFSetAttributeSize(want, MF_MT_FRAME_SIZE, uw, uh);
+			}
+			UINT32 num = 0;
+			UINT32 den = 0;
+			if (SUCCEEDED(hr) &&
+				SUCCEEDED(MFGetAttributeRatio(native, MF_MT_FRAME_RATE, &num, &den)) && num > 0 &&
+				den > 0) {
+				hr = MFSetAttributeRatio(want, MF_MT_FRAME_RATE, num, den);
+			}
+			native->Release();
+		}
+	}
+	if (SUCCEEDED(hr)) {
+		hr = reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
+										 nullptr, want);
+	}
+	want->Release();
+	return SUCCEEDED(hr);
+}
+
+IMFAttributes* readerAttributes(bool advanced) {
+	IMFAttributes* attr = nullptr;
+	if (FAILED(MFCreateAttributes(&attr, 3)) || !attr) {
+		return nullptr;
+	}
+	attr->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+	if (advanced) {
+		attr->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
+	}
+	return attr;
+}
+
+bool copyNv12(const BYTE* data, DWORD len, int w, int h, int stride, std::vector<uint8_t>& dst) {
+	if (!data || w < 2 || h < 2 || (w & 1) || (h & 1)) {
+		return false;
+	}
+	const bool bottomUp = stride < 0;
+	const int srcStride = stride < 0 ? -stride : (stride > 0 ? stride : w);
+	if (srcStride < w) {
+		return false;
+	}
+	const size_t need = static_cast<size_t>(srcStride) * static_cast<size_t>(h) * 3u / 2u;
+	if (static_cast<size_t>(len) < need) {
+		return false;
+	}
+	const size_t yBytes = static_cast<size_t>(w) * static_cast<size_t>(h);
+	dst.resize(yBytes + yBytes / 2u);
+	for (int y = 0; y < h; ++y) {
+		const int sy = bottomUp ? (h - 1 - y) : y;
+		std::memcpy(dst.data() + static_cast<size_t>(y) * static_cast<size_t>(w),
+					data + static_cast<size_t>(sy) * static_cast<size_t>(srcStride),
+					static_cast<size_t>(w));
+	}
+	const BYTE* uv = data + static_cast<size_t>(srcStride) * static_cast<size_t>(h);
+	const int uvRows = h / 2;
+	for (int y = 0; y < uvRows; ++y) {
+		const int sy = bottomUp ? (uvRows - 1 - y) : y;
+		std::memcpy(dst.data() + yBytes + static_cast<size_t>(y) * static_cast<size_t>(w),
+					uv + static_cast<size_t>(sy) * static_cast<size_t>(srcStride),
+					static_cast<size_t>(w));
+	}
+	return true;
+}
+
+void noteSampleTime(double& time, bool& haveTime, double frameStep, LONGLONG ts) {
+	double sample = static_cast<double>(ts) / 1e7;
+	const double step = frameStep > 0.0 ? frameStep : (1.0 / 30.0);
+	if (haveTime && sample <= time) {
+		sample = time + step;
+	}
+	time = sample;
+	haveTime = true;
+}
+
 } // namespace
 
-bool VideoDecoder::open(const std::string& path) {
-	close();
+bool VideoDecoder::openBackend(const std::string& path) {
 	m_path = path;
 	m_error.clear();
+	m_nv12 = false;
+	m_haveTime = false;
+	m_mfSource = nullptr;
 
 	if (!ensureMfStarted()) {
 		m_error = "Media Foundation startup failed";
 		return false;
 	}
 
-	IMFAttributes* attr = nullptr;
-	HRESULT hr = MFCreateAttributes(&attr, 1);
-	if (SUCCEEDED(hr) && attr) {
-		attr->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
+	const std::wstring wide = utf8ToWide(path);
+	if (wide.empty()) {
+		m_error = "empty path";
+		return false;
 	}
+
+	auto failOpen = [&](const char* why, HRESULT hr, IMFSourceReader* reader,
+						IMFMediaSource* source) {
+		m_error = why;
+		if (hr != S_OK) {
+			spdlog::error("[VideoDecoder] '{}': {} (0x{:08x})", path, m_error,
+						  static_cast<unsigned>(hr));
+		} else {
+			spdlog::error("[VideoDecoder] '{}': {}", path, m_error);
+		}
+		safeRelease(reader);
+		if (source) {
+			source->Shutdown();
+		}
+		safeRelease(source);
+		return false;
+	};
+
+	IMFAttributes* attr = readerAttributes(false);
 	IMFSourceReader* reader = nullptr;
-	hr = MFCreateSourceReaderFromURL(utf8ToWide(path).c_str(), attr, &reader);
+	IMFMediaSource* source = nullptr;
+	if (!readerFromUrl(wide, attr, reader, source)) {
+		safeRelease(attr);
+		return failOpen("cannot open file (MFCreateSourceReaderFromURL failed)", E_FAIL, reader,
+						source);
+	}
 	safeRelease(attr);
-	if (FAILED(hr) || !reader) {
-		m_error = "cannot open file (MFCreateSourceReaderFromURL failed)";
-		spdlog::error("[VideoDecoder] '{}': {} (0x{:08x})", path, m_error,
-					  static_cast<unsigned>(hr));
+	selectVideoStream(reader);
+
+	// NV12 is the hardware decoder's native layout. RGB32 forces a software
+	// color convert of the whole frame on every sample.
+	if (!setVideoSubtype(reader, MFVideoFormat_NV12, true)) {
 		safeRelease(reader);
-		return false;
+		attr = readerAttributes(true);
+		bool opened = false;
+		if (source) {
+			opened = SUCCEEDED(MFCreateSourceReaderFromMediaSource(source, attr, &reader)) &&
+					 reader != nullptr;
+		} else {
+			opened = readerFromUrl(wide, attr, reader, source);
+		}
+		safeRelease(attr);
+		if (!opened) {
+			return failOpen("cannot open file (MFCreateSourceReaderFromURL failed)", E_FAIL, reader,
+							source);
+		}
+		selectVideoStream(reader);
+		if (!setVideoSubtype(reader, MFVideoFormat_RGB32, false)) {
+			return failOpen("no NV12 or RGB32 output for this file (unsupported codec?)", E_FAIL,
+							reader, source);
+		}
 	}
 
-	reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
-	reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), TRUE);
-
-	IMFMediaType* want = nullptr;
-	hr = MFCreateMediaType(&want);
-	if (SUCCEEDED(hr)) {
-		hr = want->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-	}
-	if (SUCCEEDED(hr)) {
-		hr = want->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-	}
-	if (SUCCEEDED(hr)) {
-		hr = reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
-										 nullptr, want);
-	}
-	safeRelease(want);
-	if (FAILED(hr)) {
-		m_error = "no RGB32 output for this file (unsupported codec?)";
-		spdlog::error("[VideoDecoder] '{}': {} (0x{:08x})", path, m_error,
-					  static_cast<unsigned>(hr));
-		safeRelease(reader);
-		return false;
-	}
-
-	if (!readOutputFormat(reader, m_w, m_h, m_stride, m_frameStep)) {
-		m_error = "cannot read output format";
-		spdlog::error("[VideoDecoder] '{}': {}", path, m_error);
-		safeRelease(reader);
-		return false;
+	if (!readOutputFormat(reader, m_w, m_h, m_stride, m_frameStep, m_nv12)) {
+		return failOpen("cannot read output format", S_OK, reader, source);
 	}
 
 	PROPVARIANT var;
@@ -496,19 +1102,29 @@ bool VideoDecoder::open(const std::string& path) {
 	PropVariantClear(&var);
 
 	m_fmt = reader;
+	m_mfSource = source;
 	m_time = 0.0;
 	m_open = true;
-	spdlog::info("[VideoDecoder] opened '{}' {}x{} ({:.2f}s, Media Foundation)", path, m_w, m_h,
-				 m_duration);
+	const double fps = m_frameStep > 0.0 ? 1.0 / m_frameStep : 0.0;
+	spdlog::info("[VideoDecoder] opened '{}' {}x{} ({:.2f}s, {:.2f} fps, Media Foundation {})",
+				 path, m_w, m_h, m_duration, fps, m_nv12 ? "NV12" : "RGB32");
 	return true;
 }
 
-void VideoDecoder::close() {
+void VideoDecoder::closeBackend() {
 	if (m_fmt) {
 		static_cast<IMFSourceReader*>(m_fmt)->Release();
 		m_fmt = nullptr;
 	}
+	if (m_mfSource) {
+		auto* source = static_cast<IMFMediaSource*>(m_mfSource);
+		source->Shutdown();
+		source->Release();
+		m_mfSource = nullptr;
+	}
 	m_open = false;
+	m_nv12 = false;
+	m_haveTime = false;
 	m_stream = -1;
 	m_stride = 0;
 	m_w = m_h = 0;
@@ -530,6 +1146,7 @@ bool VideoDecoder::seek(double seconds) {
 		return false;
 	}
 	m_time = seconds;
+	m_haveTime = false;
 	return true;
 }
 
@@ -554,7 +1171,7 @@ bool VideoDecoder::decodeNext(std::vector<uint8_t>& rgba, int& w, int& h, FrameL
 			return false;
 		}
 		if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
-			readOutputFormat(reader, m_w, m_h, m_stride, m_frameStep);
+			readOutputFormat(reader, m_w, m_h, m_stride, m_frameStep, m_nv12);
 		}
 		if (!sample) {
 			continue;
@@ -567,25 +1184,34 @@ bool VideoDecoder::decodeNext(std::vector<uint8_t>& rgba, int& w, int& h, FrameL
 			BYTE* data = nullptr;
 			DWORD len = 0;
 			if (SUCCEEDED(buf->Lock(&data, nullptr, &len)) && data) {
-				const int stride = (m_stride != 0) ? m_stride : m_w * 4;
-				const size_t absStride = static_cast<size_t>(stride < 0 ? -stride : stride);
-				// Bottom-up (negative stride) rows run last-to-first in the buffer.
-				if (len >= absStride * static_cast<size_t>(m_h)) {
-					// RGB32 is BGRX. Copy rows (flip if bottom-up). Alpha stays 0;
-					// the GL upload swizzle treats it as opaque.
-					rgba.resize(static_cast<size_t>(m_w) * static_cast<size_t>(m_h) * 4u);
-					const bool bottomUp = stride < 0;
-					for (int y = 0; y < m_h; ++y) {
-						const int sy = bottomUp ? (m_h - 1 - y) : y;
-						const BYTE* src = data + absStride * static_cast<size_t>(sy);
-						std::memcpy(rgba.data() +
-										static_cast<size_t>(y) * static_cast<size_t>(m_w) * 4u,
-									src, static_cast<size_t>(m_w) * 4u);
+				if (m_nv12) {
+					ok = copyNv12(data, len, m_w, m_h, m_stride, rgba);
+					if (ok) {
+						w = m_w;
+						h = m_h;
+						layout = FrameLayout::Nv12;
 					}
-					w = m_w;
-					h = m_h;
-					layout = FrameLayout::Bgra;
-					ok = true;
+				} else {
+					const int stride = (m_stride != 0) ? m_stride : m_w * 4;
+					const size_t absStride = static_cast<size_t>(stride < 0 ? -stride : stride);
+					// Bottom-up (negative stride) rows run last-to-first in the buffer.
+					if (len >= absStride * static_cast<size_t>(m_h)) {
+						// RGB32 is BGRX. Copy rows (flip if bottom-up). Alpha stays 0;
+						// the GL upload swizzle treats it as opaque.
+						rgba.resize(static_cast<size_t>(m_w) * static_cast<size_t>(m_h) * 4u);
+						const bool bottomUp = stride < 0;
+						for (int y = 0; y < m_h; ++y) {
+							const int sy = bottomUp ? (m_h - 1 - y) : y;
+							const BYTE* src = data + absStride * static_cast<size_t>(sy);
+							std::memcpy(rgba.data() +
+											static_cast<size_t>(y) * static_cast<size_t>(m_w) * 4u,
+										src, static_cast<size_t>(m_w) * 4u);
+						}
+						w = m_w;
+						h = m_h;
+						layout = FrameLayout::Bgra;
+						ok = true;
+					}
 				}
 				buf->Unlock();
 			}
@@ -595,22 +1221,23 @@ bool VideoDecoder::decodeNext(std::vector<uint8_t>& rgba, int& w, int& h, FrameL
 		if (!ok) {
 			continue;
 		}
-		m_time = static_cast<double>(ts) / 1e7;
+		noteSampleTime(m_time, m_haveTime, m_frameStep, ts);
 		return true;
 	}
 }
 
 #else // no decode backend
 
-bool VideoDecoder::open(const std::string& path) {
+bool VideoDecoder::openBackend(const std::string& path) {
 	(void)path;
 	m_error = "no video decode backend (enable RIGVIDEO_USE_FFMPEG / install libav*)";
 	spdlog::error("[VideoDecoder] {}", m_error);
 	return false;
 }
 
-void VideoDecoder::close() {
+void VideoDecoder::closeBackend() {
 	m_open = false;
+	m_haveTime = false;
 	m_time = m_duration = 0.0;
 	m_stream = -1;
 	m_w = m_h = 0;

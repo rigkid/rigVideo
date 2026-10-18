@@ -130,6 +130,44 @@ bool approx(uint8_t got, int want, int tol = 48) {
 	return got >= want - tol && got <= want + tol;
 }
 
+uint8_t clamp8(int v) {
+	if (v < 0) {
+		return 0;
+	}
+	if (v > 255) {
+		return 255;
+	}
+	return static_cast<uint8_t>(v);
+}
+
+// Studio-swing BT.601, matching the GPU NV12 upload. Output is BGRA.
+bool nv12ToBgra(const std::vector<uint8_t>& nv12, int w, int h, std::vector<uint8_t>& bgra) {
+	if (w < 2 || h < 2 || (w & 1) || (h & 1)) {
+		return false;
+	}
+	const size_t yBytes = static_cast<size_t>(w) * static_cast<size_t>(h);
+	if (nv12.size() < yBytes + yBytes / 2u) {
+		return false;
+	}
+	bgra.resize(yBytes * 4u);
+	const uint8_t* yPlane = nv12.data();
+	const uint8_t* uvPlane = nv12.data() + yBytes;
+	for (int y = 0; y < h; ++y) {
+		for (int x = 0; x < w; ++x) {
+			const float c = static_cast<float>(yPlane[y * w + x]) - 16.f;
+			const int uv = (y / 2) * w + (x & ~1);
+			const float d = static_cast<float>(uvPlane[uv]) - 128.f;
+			const float e = static_cast<float>(uvPlane[uv + 1]) - 128.f;
+			uint8_t* px = bgra.data() + static_cast<size_t>(y * w + x) * 4u;
+			px[0] = clamp8(static_cast<int>(1.164f * c + 2.017f * d));
+			px[1] = clamp8(static_cast<int>(1.164f * c - 0.392f * d - 0.813f * e));
+			px[2] = clamp8(static_cast<int>(1.164f * c + 1.596f * e));
+			px[3] = 0;
+		}
+	}
+	return true;
+}
+
 int runRoundtrip() {
 	if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) || FAILED(MFStartup(MF_VERSION))) {
 		return fail("Media Foundation startup");
@@ -159,18 +197,47 @@ int runRoundtrip() {
 			rc = fail("first frame decode");
 		} else if (w != kW || h != kH) {
 			rc = fail("frame size mismatch");
-		} else if (rgba.size() != static_cast<size_t>(kW) * kH * 4) {
-			rc = fail("rgba size mismatch");
-		} else if (layout != rigkit::video::FrameLayout::Bgra) {
-			rc = fail("expected BGRA output");
+		} else if (layout != rigkit::video::FrameLayout::Bgra &&
+				   layout != rigkit::video::FrameLayout::Nv12) {
+			rc = fail("expected BGRA or NV12 output");
 		} else {
+			std::vector<uint8_t> view;
+			const std::vector<uint8_t>* bgra = &rgba;
+			if (layout == rigkit::video::FrameLayout::Nv12) {
+				if (!nv12ToBgra(rgba, w, h, view)) {
+					rc = fail("NV12 convert");
+				} else {
+					bgra = &view;
+				}
+			} else if (rgba.size() != static_cast<size_t>(kW) * kH * 4) {
+				rc = fail("rgba size mismatch");
+			}
+			if (rc != 0) {
+				// Channel check below is skipped.
+			} else if (bgra->size() != static_cast<size_t>(kW) * kH * 4) {
+				rc = fail("bgra size mismatch");
+			}
+		}
+		if (rc == 0 && (layout == rigkit::video::FrameLayout::Bgra ||
+						layout == rigkit::video::FrameLayout::Nv12)) {
+			std::vector<uint8_t> view;
+			const uint8_t* px = rgba.data();
+			if (layout == rigkit::video::FrameLayout::Nv12) {
+				if (!nv12ToBgra(rgba, w, h, view)) {
+					rc = fail("NV12 convert");
+				} else {
+					px = view.data();
+				}
+			}
 			// BGRA memory: blue rises along x, green rises along y. Alpha is padding.
-			const uint8_t* topRight = &rgba[4 * (kW - 1)];
-			const uint8_t* bottomLeft = &rgba[static_cast<size_t>(kH - 1) * kW * 4];
-			if (!approx(topRight[0], 255) || !approx(topRight[1], 0)) {
-				rc = fail("channel order (blue gradient along x)");
-			} else if (!approx(bottomLeft[1], 255) || !approx(bottomLeft[0], 0)) {
-				rc = fail("orientation (green gradient along y)");
+			if (rc == 0 && px) {
+				const uint8_t* topRight = px + 4 * (kW - 1);
+				const uint8_t* bottomLeft = px + static_cast<size_t>(kH - 1) * kW * 4;
+				if (!approx(topRight[0], 255) || !approx(topRight[1], 0)) {
+					rc = fail("channel order (blue gradient along x)");
+				} else if (!approx(bottomLeft[1], 255) || !approx(bottomLeft[0], 0)) {
+					rc = fail("orientation (green gradient along y)");
+				}
 			}
 		}
 		if (rc == 0) {
