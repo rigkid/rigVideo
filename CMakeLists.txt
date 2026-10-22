@@ -62,10 +62,12 @@ add_library(${PACK_NAME} STATIC
 	src/VideoFileIo.h
 	src/VideoHub.cpp
 	src/VideoHub.h
+	src/MediaUrl.cpp
+	src/MediaUrl.h
 )
 target_link_libraries(${PACK_NAME} PUBLIC rigkit)
 if(WIN32)
-	target_link_libraries(${PACK_NAME} PRIVATE vfw32 mf mfplat mfreadwrite mfuuid ole32 propsys shlwapi cfgmgr32)
+	target_link_libraries(${PACK_NAME} PRIVATE vfw32 mf mfplat mfreadwrite mfuuid ole32 urlmon propsys shlwapi cfgmgr32)
 endif()
 if(_rigvideo_has_ffmpeg)
 	target_compile_definitions(${PACK_NAME} PRIVATE RIGVIDEO_HAS_FFMPEG=1)
@@ -91,3 +93,5 @@ if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/tools/video_smoke.cpp")
 		target_link_libraries(video_smoke PRIVATE mf mfplat mfreadwrite mfuuid ole32 propsys shlwapi)
 	endif()
 endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/RigVideoTools.cmake")

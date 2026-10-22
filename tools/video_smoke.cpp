@@ -3,6 +3,7 @@
 // decode it back and verify size, duration, channel order, frame count, and loop.
 // Other hosts: report backend availability only (decode there is FFmpeg-fulfilled).
 
+#include "MediaUrl.h"
 #include "VideoDecoder.h"
 
 #include <cstdio>
@@ -270,6 +271,24 @@ int runRoundtrip() {
 } // namespace
 
 int main() {
+	if (rigkit::video::youtubeIdFromUrl("https://youtu.be/abcdefghijk") != "abcdefghijk") {
+		return fail("youtube id");
+	}
+	if (rigkit::video::youtubeIdFromUrl("https://www.youtube.com/watch?v=abcdefghijk") !=
+		"abcdefghijk") {
+		return fail("youtube watch id");
+	}
+	if (!rigkit::video::isDirectMediaUrl("https://example.com/clip.mp4?dl=1")) {
+		return fail("direct media url");
+	}
+	if (rigkit::video::isDirectMediaUrl("https://www.youtube.com/watch?v=abcdefghijk")) {
+		return fail("watch page is not a file");
+	}
+#if defined(RIGVIDEO_HAS_PAGE_TOOLS)
+	if (!rigkit::video::ytDlpAvailable()) {
+		return fail("yt-dlp is not beside the executable");
+	}
+#endif
 	if (!rigkit::video::videoDecodeAvailable()) {
 		std::printf("video_smoke skip: no decode backend on this host\n");
 		return 0;

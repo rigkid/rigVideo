@@ -5,7 +5,7 @@
   "version": "0.1.0",
   "author": "Rigkid",
   "license": "MIT Rigkid Contributors",
-  "description": "Video IO - webcam capture (MF/VFW/V4L2), video file decode (FFmpeg / Media Foundation), filmstrip/still, ffmpeg CLI trim/extract, device hub. CODE ONLY, leaf.",
+  "description": "Video IO - webcam capture (MF/VFW/V4L2), video file decode (FFmpeg / Media Foundation), filmstrip/still, ffmpeg CLI trim/extract, page URL resolve/download with the pinned yt-dlp and qjs this pack deploys, device hub. CODE ONLY, leaf.",
   "dependencies": [],
   "include_paths": [
     "src"

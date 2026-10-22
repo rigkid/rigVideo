@@ -12,9 +12,12 @@ namespace rigkit {
  * @details Owns `video::WebcamCapture` (MF/VFW on Windows, V4L2 on Linux),
  * `video::VideoDecoder` (FFmpeg when linked) and `video::VideoHub`, which
  * enumerates devices, resolves saved device names back to live indices, and
- * shares one physical camera between multiple consumers (e.g. both KidVJ
- * decks). Registers the `rigVideo.capture` preference section (preferred
- * camera + default capture size). Leaf pack: no components, no systems.
+ * shares one physical camera between multiple consumers (e.g. both RigVJ
+ * decks). `video::resolveMediaUrl` / `downloadMediaUrl` turn a page URL into
+ * a file with the `yt-dlp` and `qjs` deployed beside the executable. Registers
+ * the `rigVideo.capture` preference
+ * section (preferred camera + default capture size). Leaf pack: no components,
+ * no systems.
  */
 class rigVideo : public IPack {
   public:
