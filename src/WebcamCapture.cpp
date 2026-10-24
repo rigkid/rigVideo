@@ -805,13 +805,18 @@ struct MfDelivery {
 /**
  * @brief Async source-reader callback.
  * @details Synchronous ReadSample never returns on some UVC drivers, and joining that
- * thread is the hang when the deck is ejected. Samples arrive here; the capture thread
- * only waits on a condition variable.
+ * thread is the hang when the deck is ejected. Samples arrive here. The next ReadSample
+ * is issued by the capture thread, not from this callback: doing it here re-enters the
+ * source reader and freezes the thread that opened the camera.
  */
 struct MfPump : public IMFSourceReaderCallback {
 	std::atomic<long> refs{1};
 	std::atomic<int> inflight{0};
 	std::atomic<bool> stop{false};
+	/// One async ReadSample is in flight. The capture thread issues the next one
+	/// after this callback returns. Issuing it here re-enters the source reader
+	/// and, when the reader was created on the UI thread, freezes the app.
+	bool readOutstanding = false;
 	std::mutex mu;
 	std::condition_variable cv;
 	IMFSourceReader* reader = nullptr;
@@ -854,6 +859,10 @@ struct MfPump : public IMFSourceReaderCallback {
 		inflight.fetch_add(1);
 		if (stop.load()) {
 			inflight.fetch_sub(1);
+			{
+				std::lock_guard<std::mutex> lock(mu);
+				readOutstanding = false;
+			}
 			cv.notify_all();
 			return S_OK;
 		}
@@ -881,9 +890,9 @@ struct MfPump : public IMFSourceReaderCallback {
 			}
 		}
 
-		IMFSourceReader* reissue = nullptr;
 		{
 			std::lock_guard<std::mutex> lock(mu);
+			readOutstanding = false;
 			if (stop.load()) {
 				fatal = true;
 			}
@@ -896,19 +905,37 @@ struct MfPump : public IMFSourceReaderCallback {
 				pending = std::move(got);
 				fresh = true;
 			}
-			if (!stop.load() && !failed && reader) {
-				reissue = reader;
-				reissue->AddRef();
-			}
-		}
-		if (reissue) {
-			reissue->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, nullptr,
-								nullptr, nullptr, nullptr);
-			reissue->Release();
 		}
 		inflight.fetch_sub(1);
 		cv.notify_all();
 		return S_OK;
+	}
+
+	/// @brief Ask for the next sample. No-op when one read is already in flight.
+	void issueRead() {
+		IMFSourceReader* r = nullptr;
+		{
+			std::lock_guard<std::mutex> lock(mu);
+			if (stop.load() || failed || readOutstanding || !reader) {
+				return;
+			}
+			readOutstanding = true;
+			r = reader;
+			r->AddRef();
+		}
+		const HRESULT hr =
+			r->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, nullptr,
+						  nullptr, nullptr, nullptr);
+		r->Release();
+		if (FAILED(hr)) {
+			std::lock_guard<std::mutex> lock(mu);
+			readOutstanding = false;
+			if (!failed) {
+				failed = true;
+				error = explainReadFailure(hr, deviceLabel, portHint);
+			}
+			cv.notify_all();
+		}
 	}
 };
 
@@ -1078,6 +1105,7 @@ bool WebcamCapture::openMf(int deviceIndex, int preferW, int preferH) {
 		// is decoded from the sample instead.
 		readerAttr->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, FALSE);
 		readerAttr->SetUINT32(MF_READWRITE_DISABLE_CONVERTERS, TRUE);
+		readerAttr->SetUINT32(MF_LOW_LATENCY, TRUE);
 		readerAttr->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, pump);
 	}
 
@@ -1157,16 +1185,8 @@ bool WebcamCapture::openMf(int deviceIndex, int preferW, int preferH) {
 		return failOpen("MF: could not read frame layout");
 	}
 	pump->reader = reader;
-	hr = reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, nullptr,
-							nullptr, nullptr, nullptr);
-	if (FAILED(hr)) {
-		pump->reader = nullptr;
-		m_mfReader = nullptr;
-		m_mfSource = nullptr;
-		m_mfPump = nullptr;
-		m_useMf = false;
-		return failOpen("MF: ReadSample failed 0x" + std::to_string(static_cast<unsigned>(hr)));
-	}
+	// The capture thread issues ReadSample. Doing it here runs it on the UI thread,
+	// and the callback used to re-issue it while the source reader lock was held.
 	m_backendName = "mf";
 	m_open = true;
 	spdlog::info("[WebcamCapture] opened device {} ({}x{}) via Media Foundation", deviceIndex, m_w,
@@ -1265,12 +1285,14 @@ bool WebcamCapture::grabMf(std::vector<uint8_t>& pixels, int& w, int& h, FrameLa
 	if (!pump) {
 		return false;
 	}
+	pump->issueRead();
 
 	MfDelivery got;
 	{
 		std::unique_lock<std::mutex> lock(pump->mu);
-		pump->cv.wait_for(lock, std::chrono::milliseconds(250),
-						  [&] { return pump->fresh || pump->failed || pump->stop.load(); });
+		pump->cv.wait_for(lock, std::chrono::milliseconds(250), [&] {
+			return pump->fresh || pump->failed || pump->stop.load() || !pump->readOutstanding;
+		});
 		if (pump->failed) {
 			m_error = pump->error.empty() ? explainReadFailure(E_FAIL, m_deviceLabel, m_portHint)
 										  : pump->error;
@@ -1283,6 +1305,9 @@ bool WebcamCapture::grabMf(std::vector<uint8_t>& pixels, int& w, int& h, FrameLa
 		got = std::move(pump->pending);
 		pump->fresh = false;
 	}
+	// Next sample while this one is decoded. Not from the callback: that re-enters
+	// the source reader and stalls the thread that opened the camera.
+	pump->issueRead();
 	if (got.hasFormat) {
 		if (got.w > 0 && got.h > 0) {
 			m_w = got.w;

@@ -1,0 +1,24 @@
+{
+  "name": "video",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "rigVideo example - enumerate capture devices and report decode backends",
+  "window": { "width": 720, "height": 480, "title": "rigVideo - video" },
+  "dependencies": [
+    {
+      "name": "rigComponent",
+      "url": "https://github.com/rigkid/rigComponent.git",
+      "ref": "main"
+    },
+    {
+      "name": "rigImGui",
+      "url": "https://github.com/rigkid/rigImGui.git",
+      "ref": "main"
+    },
+    {
+      "name": "rigVideo",
+      "url": "https://github.com/rigkid/rigVideo.git",
+      "ref": "main"
+    }
+  ]
+}

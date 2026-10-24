@@ -3,6 +3,7 @@
 #include "VideoSettings.h"
 
 #include <algorithm>
+#include <chrono>
 #include <utility>
 
 namespace rigkit {
@@ -30,16 +31,21 @@ bool SharedWebcam::latest(uint64_t& lastSeenSeq, std::vector<uint8_t>& pixels, i
 	std::lock_guard<std::mutex> lock(m_mutex);
 	// Whichever consumer polls first pulls the device's newest frame into the
 	// shared cache; everyone then copies from the cache at their own pace.
+	// Hand the previous cache buffer back to the capture thread so the next
+	// frame reuses it instead of allocating another full picture.
 	std::vector<uint8_t> fresh;
+	fresh.swap(m_frame);
 	int fw = 0;
 	int fh = 0;
 	FrameLayout freshLayout = FrameLayout::Rgba;
 	if (m_cap.grab(fresh, fw, fh, freshLayout) && fw > 0 && fh > 0) {
-		m_frame = std::move(fresh);
+		m_frame.swap(fresh);
 		m_w = fw;
 		m_h = fh;
 		m_layout = freshLayout;
 		++m_seq;
+	} else {
+		m_frame.swap(fresh);
 	}
 	if (m_seq == lastSeenSeq || m_frame.empty()) {
 		return false;
@@ -92,9 +98,27 @@ VideoHub& VideoHub::instance() {
 
 std::vector<WebcamDeviceInfo> VideoHub::devices(bool refresh) {
 	std::lock_guard<std::mutex> lock(m_mutex);
+	using clock = std::chrono::steady_clock;
+	static clock::time_point next{};
+	const auto now = clock::now();
+	bool streaming = false;
+	for (const auto& entry : m_open) {
+		const std::shared_ptr<SharedWebcam> dev = entry.second.lock();
+		if (dev && dev->isOpen()) {
+			streaming = true;
+			break;
+		}
+	}
+	// MFEnumDeviceSources leaks activations and gets slower each call. While a
+	// camera is streaming it also blocks this thread for a second or two and
+	// the picture drops to a crawl. Panels ask every frame; serve them the cache.
+	if (m_devicesFresh && (now < next || streaming)) {
+		refresh = false;
+	}
 	if (refresh || !m_devicesFresh) {
 		m_devices = WebcamCapture::listDevices();
 		m_devicesFresh = true;
+		next = now + std::chrono::seconds(2);
 	}
 	return m_devices;
 }

@@ -85,13 +85,19 @@ class VideoHub {
   public:
 	static VideoHub& instance();
 
-	/** @brief Capture devices. Cached; pass true to re-enumerate. */
+	/**
+	 * @brief Capture devices. Cached; pass true to re-enumerate.
+	 * @details A refresh is ignored for two seconds after the last one, and for
+	 * the whole time a camera is already open. `MFEnumDeviceSources` on that
+	 * path blocks the caller for a second or two and stalls the live stream.
+	 */
 	std::vector<WebcamDeviceInfo> devices(bool refresh = false);
 
 	/**
 	 * @brief Live index for a saved device identity.
-	 * @details Re-enumerates first. Exact name match wins. A named camera that
-	 * is not plugged in returns -1 — never another device. `fallbackIndex` is
+	 * @details Uses the cached device list (a refresh while a camera is open is
+	 * ignored; see `devices`). Exact name match wins. A named camera that is
+	 * not plugged in returns -1 — never another device. `fallbackIndex` is
 	 * used only when `name` is empty, and only if that index is still live.
 	 */
 	int resolveDevice(const std::string& name, int fallbackIndex);
