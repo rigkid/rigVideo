@@ -73,7 +73,8 @@ void VideoApp::setup() {
 	packs->setupAll();
 
 	if (auto* ui = m_engine->getUiManager()) {
-		if (auto* wm = ui->getWindowManager()) {
+		auto* mui = dynamic_cast<rigkit::Mui*>(ui);
+		if (auto* wm = mui ? mui->getWindowManager() : nullptr) {
 			wm->createWindow<HubWindow>();
 			wm->showWindow("Hub");
 		}
