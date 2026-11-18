@@ -5,7 +5,6 @@
 # not on PATH.
 # Install from the pack or from the RigKit host:
 #   ./tools/install-hooks.sh
-#   tools\install-hooks.bat
 #
 
 cd "$(git rev-parse --show-toplevel)" || exit 1

@@ -29,6 +29,6 @@ Hooks only look for `clang-format` on PATH and warn, without formatting, when it
 - **macOS:** `brew install clang-format`
 - **Linux:** `sudo apt install clang-format`
 
-From a RigKit host checkout, `tools\install-hooks.bat` / `./tools/install-hooks.sh` wires every pack repo. Full policy: [RigKit packs Style](https://github.com/rigkid/RigKit/blob/main/packs/README.md#style).
+From a RigKit host checkout, `./tools/install-hooks.sh` wires every pack repo. Full policy: [RigKit packs Style](https://github.com/rigkid/RigKit/blob/main/packs/README.md#style).
 
 [API/docs](https://rigkid.github.io/rigVideo/)
