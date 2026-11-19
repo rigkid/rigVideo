@@ -197,6 +197,7 @@ int runRoundtrip() {
 		} else if (!dec.update(0.f, false, rgba, w, h, layout)) {
 			rc = fail("first frame decode");
 		} else if (w != kW || h != kH) {
+			std::printf("video_smoke: decoded %dx%d, expected %dx%d\n", w, h, kW, kH);
 			rc = fail("frame size mismatch");
 		} else if (layout != rigkit::video::FrameLayout::Bgra &&
 				   layout != rigkit::video::FrameLayout::Nv12) {
@@ -251,6 +252,7 @@ int runRoundtrip() {
 				}
 			}
 			if (rc == 0 && frames < kFrames - 5) {
+				std::printf("video_smoke: decoded %d frames, expected %d\n", frames, kFrames);
 				rc = fail("too few frames decoded");
 			}
 			if (rc == 0 && !dec.update(0.f, true, rgba, w, h, layout)) {

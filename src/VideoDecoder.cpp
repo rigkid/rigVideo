@@ -312,7 +312,8 @@ bool VideoDecoder::onWorker(const std::function<bool()>& fn) {
 	return fut.get();
 }
 
-bool VideoDecoder::takePending(std::vector<uint8_t>& pixels, int& w, int& h, FrameLayout& layout) {
+bool VideoDecoder::takePending(std::vector<uint8_t>& pixels, int& w, int& h, FrameLayout& layout,
+							   bool ignoreClock) {
 	{
 		std::lock_guard<std::mutex> lock(m_mu);
 		if (!m_hasPending) {
@@ -320,8 +321,9 @@ bool VideoDecoder::takePending(std::vector<uint8_t>& pixels, int& w, int& h, Fra
 		}
 		// Hold a frame the clock has not reached yet (slow rates, pause).
 		// A seek result is the frame the scrub asked for; show it even when the
-		// sample time sits a little after the playhead.
-		if (!m_presentSeek && m_pendingTime > m_target + m_frameStep * 0.5) {
+		// sample time sits a little after the playhead. Stepped reads
+		// (`ignoreClock`) take the pending frame as the next frame in sequence.
+		if (!ignoreClock && !m_presentSeek && m_pendingTime > m_target + m_frameStep * 0.5) {
 			return false;
 		}
 		pixels.swap(m_pending);
@@ -376,6 +378,12 @@ bool VideoDecoder::update(float dt, bool loop, std::vector<uint8_t>& pixels, int
 		return false;
 	}
 	if (dt <= 0.f) {
+		// Stepped read: the pump's pending frame is the next frame in sequence,
+		// so take it instead of decoding past it, and stop the pump racing ahead.
+		m_playing.store(false);
+		if (takePending(pixels, w, h, layout, true)) {
+			return true;
+		}
 		return onWorker([&] {
 			if (decodeNext(pixels, w, h, layout)) {
 				return true;
@@ -462,6 +470,9 @@ bool VideoDecoder::readNext(std::vector<uint8_t>& pixels, int& w, int& h, FrameL
 		return false;
 	}
 	m_playing.store(false);
+	if (takePending(pixels, w, h, layout, true)) {
+		return true;
+	}
 	return onWorker([&] { return decodeNext(pixels, w, h, layout); });
 }
 
@@ -795,8 +806,11 @@ template <typename T> void safeRelease(T*& p) {
 }
 
 /// Read frame size, row stride, and frame step from the reader's current output type.
-bool readOutputFormat(IMFSourceReader* reader, int& w, int& h, int& stride, double& frameStep,
-					  bool& nv12) {
+/// Decoders pad coded frames (128x72 H.264 ships as 128x80); the display aperture
+/// carries the true picture size, so `w`/`h` report the aperture while `codedW`/
+/// `codedH` and `apX`/`apY` describe where the picture sits inside the coded frame.
+bool readOutputFormat(IMFSourceReader* reader, int& w, int& h, int& codedW, int& codedH, int& apX,
+					  int& apY, int& stride, double& frameStep, bool& nv12) {
 	IMFMediaType* type = nullptr;
 	if (FAILED(reader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
 										   &type)) ||
@@ -808,8 +822,24 @@ bool readOutputFormat(IMFSourceReader* reader, int& w, int& h, int& stride, doub
 	const bool ok =
 		SUCCEEDED(MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &uw, &uh)) && uw > 0 && uh > 0;
 	if (ok) {
-		w = static_cast<int>(uw);
-		h = static_cast<int>(uh);
+		w = codedW = static_cast<int>(uw);
+		h = codedH = static_cast<int>(uh);
+		apX = apY = 0;
+		MFVideoArea area = {};
+		for (const GUID key : {MF_MT_GEOMETRIC_APERTURE, MF_MT_MINIMUM_DISPLAY_APERTURE}) {
+			if (SUCCEEDED(
+					type->GetBlob(key, reinterpret_cast<UINT8*>(&area), sizeof(area), nullptr)) &&
+				area.Area.cx > 0 && area.Area.cy > 0 && area.Area.cx <= codedW &&
+				area.Area.cy <= codedH && area.OffsetX.value >= 0 && area.OffsetY.value >= 0 &&
+				area.OffsetX.value + area.Area.cx <= codedW &&
+				area.OffsetY.value + area.Area.cy <= codedH) {
+				w = static_cast<int>(area.Area.cx);
+				h = static_cast<int>(area.Area.cy);
+				apX = area.OffsetX.value;
+				apY = area.OffsetY.value;
+				break;
+			}
+		}
 		GUID subtype = {};
 		nv12 = SUCCEEDED(type->GetGUID(MF_MT_SUBTYPE, &subtype)) && subtype == MFVideoFormat_NV12;
 		UINT32 s = 0;
@@ -974,33 +1004,39 @@ IMFAttributes* readerAttributes(bool advanced) {
 	return attr;
 }
 
-bool copyNv12(const BYTE* data, DWORD len, int w, int h, int stride, std::vector<uint8_t>& dst) {
-	if (!data || w < 2 || h < 2 || (w & 1) || (h & 1)) {
+/// Copy the display aperture (`w`x`h` at `apX`,`apY`) out of a coded NV12 frame
+/// (`srcW`x`srcH`, planes laid out at the coded size) into a tight NV12 buffer.
+bool copyNv12(const BYTE* data, DWORD len, int w, int h, int srcW, int srcH, int apX, int apY,
+			  int stride, std::vector<uint8_t>& dst) {
+	if (!data || w < 2 || h < 2 || (w & 1) || (h & 1) || srcW < w || srcH < h) {
 		return false;
 	}
 	const bool bottomUp = stride < 0;
-	const int srcStride = stride < 0 ? -stride : (stride > 0 ? stride : w);
-	if (srcStride < w) {
+	const int srcStride = stride < 0 ? -stride : (stride > 0 ? stride : srcW);
+	if (srcStride < srcW) {
 		return false;
 	}
-	const size_t need = static_cast<size_t>(srcStride) * static_cast<size_t>(h) * 3u / 2u;
+	const size_t need = static_cast<size_t>(srcStride) * static_cast<size_t>(srcH) * 3u / 2u;
 	if (static_cast<size_t>(len) < need) {
 		return false;
 	}
 	const size_t yBytes = static_cast<size_t>(w) * static_cast<size_t>(h);
 	dst.resize(yBytes + yBytes / 2u);
 	for (int y = 0; y < h; ++y) {
-		const int sy = bottomUp ? (h - 1 - y) : y;
+		const int sy = bottomUp ? (srcH - 1 - (apY + y)) : (apY + y);
 		std::memcpy(dst.data() + static_cast<size_t>(y) * static_cast<size_t>(w),
-					data + static_cast<size_t>(sy) * static_cast<size_t>(srcStride),
+					data + static_cast<size_t>(sy) * static_cast<size_t>(srcStride) +
+						static_cast<size_t>(apX),
 					static_cast<size_t>(w));
 	}
-	const BYTE* uv = data + static_cast<size_t>(srcStride) * static_cast<size_t>(h);
+	const BYTE* uv = data + static_cast<size_t>(srcStride) * static_cast<size_t>(srcH);
 	const int uvRows = h / 2;
+	const int srcUvRows = srcH / 2;
 	for (int y = 0; y < uvRows; ++y) {
-		const int sy = bottomUp ? (uvRows - 1 - y) : y;
+		const int sy = bottomUp ? (srcUvRows - 1 - (apY / 2 + y)) : (apY / 2 + y);
 		std::memcpy(dst.data() + yBytes + static_cast<size_t>(y) * static_cast<size_t>(w),
-					uv + static_cast<size_t>(sy) * static_cast<size_t>(srcStride),
+					uv + static_cast<size_t>(sy) * static_cast<size_t>(srcStride) +
+						static_cast<size_t>(apX),
 					static_cast<size_t>(w));
 	}
 	return true;
@@ -1088,7 +1124,8 @@ bool VideoDecoder::openBackend(const std::string& path) {
 		}
 	}
 
-	if (!readOutputFormat(reader, m_w, m_h, m_stride, m_frameStep, m_nv12)) {
+	if (!readOutputFormat(reader, m_w, m_h, m_codedW, m_codedH, m_apX, m_apY, m_stride, m_frameStep,
+						  m_nv12)) {
 		return failOpen("cannot read output format", S_OK, reader, source);
 	}
 
@@ -1128,6 +1165,8 @@ void VideoDecoder::closeBackend() {
 	m_stream = -1;
 	m_stride = 0;
 	m_w = m_h = 0;
+	m_codedW = m_codedH = 0;
+	m_apX = m_apY = 0;
 	m_time = m_duration = 0.0;
 }
 
@@ -1171,7 +1210,8 @@ bool VideoDecoder::decodeNext(std::vector<uint8_t>& rgba, int& w, int& h, FrameL
 			return false;
 		}
 		if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
-			readOutputFormat(reader, m_w, m_h, m_stride, m_frameStep, m_nv12);
+			readOutputFormat(reader, m_w, m_h, m_codedW, m_codedH, m_apX, m_apY, m_stride,
+							 m_frameStep, m_nv12);
 		}
 		if (!sample) {
 			continue;
@@ -1185,24 +1225,26 @@ bool VideoDecoder::decodeNext(std::vector<uint8_t>& rgba, int& w, int& h, FrameL
 			DWORD len = 0;
 			if (SUCCEEDED(buf->Lock(&data, nullptr, &len)) && data) {
 				if (m_nv12) {
-					ok = copyNv12(data, len, m_w, m_h, m_stride, rgba);
+					ok = copyNv12(data, len, m_w, m_h, m_codedW, m_codedH, m_apX, m_apY, m_stride,
+								  rgba);
 					if (ok) {
 						w = m_w;
 						h = m_h;
 						layout = FrameLayout::Nv12;
 					}
 				} else {
-					const int stride = (m_stride != 0) ? m_stride : m_w * 4;
+					const int stride = (m_stride != 0) ? m_stride : m_codedW * 4;
 					const size_t absStride = static_cast<size_t>(stride < 0 ? -stride : stride);
 					// Bottom-up (negative stride) rows run last-to-first in the buffer.
-					if (len >= absStride * static_cast<size_t>(m_h)) {
-						// RGB32 is BGRX. Copy rows (flip if bottom-up). Alpha stays 0;
-						// the GL upload swizzle treats it as opaque.
+					if (len >= absStride * static_cast<size_t>(m_codedH)) {
+						// RGB32 is BGRX. Copy the aperture rows (flip if bottom-up).
+						// Alpha stays 0; the GL upload swizzle treats it as opaque.
 						rgba.resize(static_cast<size_t>(m_w) * static_cast<size_t>(m_h) * 4u);
 						const bool bottomUp = stride < 0;
 						for (int y = 0; y < m_h; ++y) {
-							const int sy = bottomUp ? (m_h - 1 - y) : y;
-							const BYTE* src = data + absStride * static_cast<size_t>(sy);
+							const int sy = bottomUp ? (m_codedH - 1 - (m_apY + y)) : (m_apY + y);
+							const BYTE* src = data + absStride * static_cast<size_t>(sy) +
+											  static_cast<size_t>(m_apX) * 4u;
 							std::memcpy(rgba.data() +
 											static_cast<size_t>(y) * static_cast<size_t>(m_w) * 4u,
 										src, static_cast<size_t>(m_w) * 4u);

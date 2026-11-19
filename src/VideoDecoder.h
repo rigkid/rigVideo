@@ -91,7 +91,8 @@ class VideoDecoder {
 						FrameLayout& layout);
 	void pump();
 	bool onWorker(const std::function<bool()>& fn);
-	bool takePending(std::vector<uint8_t>& pixels, int& w, int& h, FrameLayout& layout);
+	bool takePending(std::vector<uint8_t>& pixels, int& w, int& h, FrameLayout& layout,
+					 bool ignoreClock = false);
 	static int ioInterrupt(void* opaque);
 
 	bool m_open = false;
@@ -133,10 +134,14 @@ class VideoDecoder {
 	int m_stream = -1;	   ///< FFmpeg video stream index
 	int m_srcFmt = -1;	   ///< FFmpeg source pixel format the sws converter was built for
 	int m_stride = 0;	   ///< Media Foundation row stride in bytes (negative = bottom-up)
-	int m_w = 0;
+	int m_w = 0;		   ///< Display (aperture) size reported to callers
 	int m_h = 0;
-	bool m_nv12 = false;	 ///< Media Foundation output is NV12 (else RGB32 / BGRA)
-	bool m_haveTime = false; ///< A decoded sample time has been stored in `m_time`
+	int m_codedW = 0; ///< Media Foundation coded frame size (may pad the picture)
+	int m_codedH = 0;
+	int m_apX = 0; ///< Display aperture offset inside the coded frame
+	int m_apY = 0;
+	bool m_nv12 = false;		///< Media Foundation output is NV12 (else RGB32 / BGRA)
+	bool m_haveTime = false;	///< A decoded sample time has been stored in `m_time`
 	void* m_mfSource = nullptr; ///< IMFMediaSource* we created (Shutdown on close)
 };
 
