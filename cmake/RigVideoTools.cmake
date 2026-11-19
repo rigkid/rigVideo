@@ -3,8 +3,10 @@
 # yt-dlp is Unlicense. quickjs-ng (qjs) is MIT.
 # YouTube needs the JS runtime; the official yt-dlp binary already contains
 # the challenge scripts. Bump both pins together when a site stops resolving.
+# Opt-in: linking rigVideo for decode/webcam must not download or ship these
+# executables. Apps that resolve page URLs set RIGVIDEO_FETCH_TOOLS=ON.
 
-option(RIGVIDEO_FETCH_TOOLS "Download pinned yt-dlp and qjs used for page URLs" ON)
+option(RIGVIDEO_FETCH_TOOLS "Download pinned yt-dlp and qjs used for page URLs" OFF)
 
 set(_rigvideo_ytdlp_ver "2026.10.21")
 set(_rigvideo_qjs_ver "0.17.0")
