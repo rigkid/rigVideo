@@ -3,7 +3,13 @@
 ![preview](examples/video/img/preview.png)
 
 Video IO pack: webcam capture, file decode, filmstrip / still, ffmpeg CLI trim,
-and page URL resolve via the pinned yt-dlp this pack deploys. CODE ONLY, leaf.
+and page URL resolve. CODE ONLY, leaf.
+
+Decode and webcam need no external executables. Page URL resolve
+(`resolveMediaUrl` / `downloadMediaUrl`) shells out to pinned yt-dlp / qjs
+tools; they are **opt-in**: configure with `-DRIGVIDEO_FETCH_TOOLS=ON` to
+download them and deploy them beside the exe. The default is OFF, so
+decode-only consumers ship no extra executables.
 
 ```cpp
 auto& hub = rigkit::video::VideoHub::instance();
