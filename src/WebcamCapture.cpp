@@ -923,9 +923,8 @@ struct MfPump : public IMFSourceReaderCallback {
 			r = reader;
 			r->AddRef();
 		}
-		const HRESULT hr =
-			r->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, nullptr,
-						  nullptr, nullptr, nullptr);
+		const HRESULT hr = r->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0,
+										 nullptr, nullptr, nullptr, nullptr);
 		r->Release();
 		if (FAILED(hr)) {
 			std::lock_guard<std::mutex> lock(mu);

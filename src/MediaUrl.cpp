@@ -182,8 +182,7 @@ constexpr const char* kMissingYtDlp = "yt-dlp is not deployed beside this execut
 
 std::string toolBesideExe(const char* name) {
 	std::error_code ec;
-	const std::filesystem::path beside =
-		std::filesystem::path(AppPaths::getExecutableDir()) / name;
+	const std::filesystem::path beside = std::filesystem::path(AppPaths::getExecutableDir()) / name;
 	if (std::filesystem::is_regular_file(beside, ec) && !ec) {
 		return beside.string();
 	}

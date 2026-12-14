@@ -1,5 +1,6 @@
 #include "app.h"
 
+#include "rendering/U_gladGlfw.h"
 #include "core/RigKitEngine.h"
 #include "core/pack/MPack.h"
 #include "packs/rigComponent/src/rigComponent.h"
@@ -10,11 +11,10 @@
 #include "packs/rigVideo/src/VideoFileIo.h"
 #include "packs/rigVideo/src/VideoHub.h"
 #include "packs/rigVideo/src/rigVideo.h"
-#include "rendering/U_gladGlfw.h"
 
+#include <imgui.h>
 #include <algorithm>
 #include <cstdlib>
-#include <imgui.h>
 #include <spdlog/spdlog.h>
 
 namespace {
@@ -23,7 +23,7 @@ class HubWindow : public rigkit::ImGuiPanel {
   public:
 	HubWindow()
 		: ImGuiPanel("Hub", ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoDocking |
-							 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar) {}
+								ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar) {}
 
 	void render() override {
 		if (!isVisible()) {
@@ -43,8 +43,7 @@ class HubWindow : public rigkit::ImGuiPanel {
 	void renderContents() override {
 		ImGui::TextDisabled("video::VideoHub  |  capture devices");
 		ImGui::Spacing();
-		ImGui::Text("ffmpeg on PATH  %s",
-					rigkit::video::ffmpegAvailable() ? "true" : "false");
+		ImGui::Text("ffmpeg on PATH  %s", rigkit::video::ffmpegAvailable() ? "true" : "false");
 		const auto devices = rigkit::video::VideoHub::instance().devices();
 		ImGui::Text("cameras  %d", static_cast<int>(devices.size()));
 		if (devices.empty()) {

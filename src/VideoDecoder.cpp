@@ -14,8 +14,8 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
 #include <objbase.h>
+#include <windows.h>
 #endif
 
 #if defined(RIGVIDEO_HAS_FFMPEG)
@@ -138,8 +138,8 @@ void VideoDecoder::pump() {
 			std::unique_lock<std::mutex> lock(m_mu);
 			m_cv.wait(lock, [&] {
 				const double gap = m_target - m_lastDecoded;
-				const bool behind = m_playing.load() && m_lastDecoded >= 0.0 &&
-									gap > m_frameStep * 0.5;
+				const bool behind =
+					m_playing.load() && m_lastDecoded >= 0.0 && gap > m_frameStep * 0.5;
 				// A stream that is seconds behind must not decode that gap in one burst.
 				// One frame at a time, when the caller has taken the last one.
 				const bool catchUp = behind && m_hasPending && !(m_remote && gap > 0.5);
@@ -150,12 +150,12 @@ void VideoDecoder::pump() {
 			if (!m_run.load() && !m_job) {
 				break;
 			}
-		if (m_job) {
-			job = std::move(m_job);
-			prom = m_jobPromise;
-			m_jobPromise = nullptr;
-			m_jobPending.store(false);
-		} else if (m_wantSeek) {
+			if (m_job) {
+				job = std::move(m_job);
+				prom = m_jobPromise;
+				m_jobPromise = nullptr;
+				m_jobPending.store(false);
+			} else if (m_wantSeek) {
 				m_wantSeek = false;
 				doSeek = true;
 				seekTarget = m_target;
@@ -260,9 +260,8 @@ void VideoDecoder::pump() {
 		}
 		if (!ok) {
 			std::unique_lock<std::mutex> lock(m_mu);
-			m_cv.wait_for(lock, std::chrono::milliseconds(20), [&] {
-				return !m_run.load() || static_cast<bool>(m_job) || m_wantSeek;
-			});
+			m_cv.wait_for(lock, std::chrono::milliseconds(20),
+						  [&] { return !m_run.load() || static_cast<bool>(m_job) || m_wantSeek; });
 			continue;
 		}
 		{
@@ -860,9 +859,8 @@ bool readOutputFormat(IMFSourceReader* reader, int& w, int& h, int& codedW, int&
 // YouTube throttles the Media Foundation user-agent. A browser agent keeps the
 // same signed URL at full speed. Buffering is one second so the first sample
 // is not held for the default multi-second window.
-constexpr wchar_t kBrowserUa[] =
-	L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-	L"(KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36";
+constexpr wchar_t kBrowserUa[] = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+								 L"(KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36";
 
 // MinGW's mfidl.h does not declare these. Same keys as the Windows SDK.
 const GUID kMfBrowserUserAgent = {

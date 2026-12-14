@@ -111,11 +111,12 @@ class VideoDecoder {
 	std::atomic<bool> m_loop{false};
 	std::atomic<bool> m_cancelIo{false}; ///< Abort the pump's current read or seek.
 	std::atomic<bool> m_jobPending{false};
-	bool m_remote = false; ///< http(s). A seek must not decode forward to the playhead.
+	bool m_remote = false;	   ///< http(s). A seek must not decode forward to the playhead.
 	double m_target = 0.0;	   ///< Media time the caller wants on screen.
 	double m_lastDecoded = -1; ///< Last published sample time. Negative = none yet.
 	bool m_wantSeek = false;
-	bool m_presentSeek = false; ///< The pending frame is a seek result; show it even if it is slightly ahead.
+	bool m_presentSeek =
+		false; ///< The pending frame is a seek result; show it even if it is slightly ahead.
 	std::function<bool()> m_job;
 	std::promise<bool>* m_jobPromise = nullptr;
 	std::vector<uint8_t> m_pending;
